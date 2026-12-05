@@ -25,6 +25,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/syncthing/syncthing/internal/gen/bep"
+	"github.com/syncthing/syncthing/internal/protoutil"
 	"github.com/syncthing/syncthing/lib/rand"
 )
 
@@ -287,13 +288,19 @@ func encryptFileInfo(keyGen *KeyGenerator, fi FileInfo, folderKey *[keySize]byte
 	fileKey := keyGen.FileKey(fi.Name, folderKey)
 
 	// The entire FileInfo is encrypted with a random nonce, and concatenated
-	// with that nonce.
-
-	bs, err := proto.Marshal(fi.ToWire(false))
-	if err != nil {
+	// with that nonce. Size the buffer with WireSize and marshal directly
+	// into a pooled buffer instead of letting proto.Marshal allocate the
+	// output, which saves one allocation of the whole serialized size per
+	// file. MarshalTo panics if the buffer is too small, so the size must
+	// come from WireSize, which is verified against proto.Size.
+	wire := fi.ToWire(false)
+	buf := BufferPool.Get(fi.WireSize())
+	if _, err := protoutil.MarshalTo(buf, wire); err != nil {
+		BufferPool.Put(buf)
 		panic("impossible serialization mishap: " + err.Error())
 	}
-	encryptedFI := encryptBytes(bs, fileKey)
+	encryptedFI := encryptBytes(buf, fileKey)
+	BufferPool.Put(buf)
 
 	// The vector is set to something that is higher than any other version sent
 	// previously. We do this because

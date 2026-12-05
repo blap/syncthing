@@ -78,16 +78,7 @@ func (p *standardBlockPullReorderer) Reorder(blocks []protocol.BlockInfo) []prot
 		return blocks
 	}
 
-	// Split the blocks into len(allDevices) chunks. Chunk count might be less than device count, if there are more
-	// devices than blocks.
 	chunks := chunk(blocks, p.count)
-
-	newBlocks := make([]protocol.BlockInfo, 0, len(blocks))
-
-	// First add our own chunk. We might fall off the list if there are more devices than chunks...
-	if p.myIndex < len(chunks) {
-		newBlocks = append(newBlocks, chunks[p.myIndex]...)
-	}
 
 	// The rest of the chunks we fetch in a random order in whole chunks.
 	// Generate chunk index slice and shuffle it
@@ -100,12 +91,47 @@ func (p *standardBlockPullReorderer) Reorder(blocks []protocol.BlockInfo) []prot
 
 	p.shuffle(indexes)
 
-	// Append the chunks in the order of the index slices.
-	for _, idx := range indexes {
-		newBlocks = append(newBlocks, chunks[idx]...)
+	// Reorder the chunks in place, with our own chunk first followed by
+	// the remaining chunks in the shuffled order. The chunks are
+	// contiguous ranges of blocks, so each chunk is rotated into place in
+	// turn, shifting the not yet placed chunks out of the way. This avoids
+	// allocating a second copy of the whole block list.
+	order := make([]int, 0, len(chunks))
+	if p.myIndex < len(chunks) {
+		order = append(order, p.myIndex)
+	}
+	order = append(order, indexes...)
+
+	// Current start offset of each chunk in blocks. Chunk lengths never
+	// change, only their positions do.
+	starts := make([]int, len(chunks))
+	for i := 1; i < len(chunks); i++ {
+		starts[i] = starts[i-1] + len(chunks[i-1])
 	}
 
-	return newBlocks
+	pos := 0
+	for _, idx := range order {
+		start := starts[idx]
+		if start > pos {
+			// Rotate the chunk at [start, start+len) to pos, shifting
+			// the chunks in between to the right. Rotation is done in
+			// place with the three-reversal trick.
+			seg := blocks[pos : start+len(chunks[idx])]
+			k := start - pos
+			slices.Reverse(seg[:k])
+			slices.Reverse(seg[k:])
+			slices.Reverse(seg)
+			for j := range starts {
+				if starts[j] >= pos && starts[j] < start {
+					starts[j] += len(chunks[idx])
+				}
+			}
+			starts[idx] = pos
+		}
+		pos += len(chunks[idx])
+	}
+
+	return blocks
 }
 
 func chunk(blocks []protocol.BlockInfo, partCount int) [][]protocol.BlockInfo {

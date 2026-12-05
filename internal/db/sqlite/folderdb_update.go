@@ -13,15 +13,16 @@ import (
 	"log/slog"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/jmoiron/sqlx"
 	"github.com/syncthing/syncthing/internal/db"
+	"github.com/syncthing/syncthing/internal/gen/bep"
 	"github.com/syncthing/syncthing/internal/gen/dbproto"
 	"github.com/syncthing/syncthing/internal/itererr"
 	"github.com/syncthing/syncthing/internal/slogutil"
 	"github.com/syncthing/syncthing/lib/osutil"
 	"github.com/syncthing/syncthing/lib/protocol"
-	"github.com/syncthing/syncthing/lib/sliceutil"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -31,6 +32,17 @@ const (
 	updatePointsPerBlock  = 1
 	updatePointsThreshold = 250_000
 )
+
+// wireBlockListPool reuses the []*bep.BlockInfo slices (and the
+// *bep.BlockInfo elements in them) used to marshal blocklists in Update,
+// avoiding one allocation per block. proto.Marshal copies the bytes out,
+// so a slice and its elements may be reused once Marshal has returned;
+// every element is fully overwritten before the next use. The pool is
+// package level so it persists across Update calls; a pool created
+// inside Update would be discarded on every call and reuse nothing.
+var wireBlockListPool = sync.Pool{
+	New: func() any { return make([]*bep.BlockInfo, 0, 512) },
+}
 
 func (s *folderDB) Update(device protocol.DeviceID, fs []protocol.FileInfo, options db.UpdateOptions) error {
 	s.updateLock.Lock()
@@ -181,9 +193,22 @@ func (s *folderDB) Update(device protocol.DeviceID, fs []protocol.FileInfo, opti
 		}
 
 		if len(f.Blocks) > 0 {
-			// Indirect the block list
-			blocks := sliceutil.Map(f.Blocks, protocol.BlockInfo.ToWire)
+			// Indirect the block list, reusing a pooled wire slice (and
+			// its elements) instead of allocating one *bep.BlockInfo per
+			// block. proto.Marshal copies the bytes out, so the slice is
+			// returned to the pool right after marshaling.
+			blocks := wireBlockListPool.Get().([]*bep.BlockInfo)
+			for len(blocks) < len(f.Blocks) {
+				blocks = append(blocks, &bep.BlockInfo{})
+			}
+			blocks = blocks[:len(f.Blocks)]
+			for i := range f.Blocks {
+				blocks[i].Hash = f.Blocks[i].Hash
+				blocks[i].Offset = f.Blocks[i].Offset
+				blocks[i].Size = int32(f.Blocks[i].Size)
+			}
 			bs, err := proto.Marshal(&dbproto.BlockList{Blocks: blocks})
+			wireBlockListPool.Put(blocks)
 			if err != nil {
 				return wrap(err, "marshal blocklist")
 			}
@@ -555,28 +580,22 @@ func (s *folderDB) recalcGlobalForFile(txp *txPreparedStmts, file string) error 
 	} else {
 		global.LocalFlags |= protocol.FlagLocalNeeded
 	}
+
+	// Write the global entry's flags and clear the need and global flags
+	// on all other entries, in a single UPDATE: the global row gets its
+	// computed flags, every other row with the need or global flag set
+	// has those bits cleared. This is the same set of rows and the same
+	// resulting values as the two UPDATEs it replaces, with one statement
+	// execution less per file.
 	//nolint:sqlclosecheck
 	upStmt, err := txp.Preparex(`
-		UPDATE files SET local_flags = ?
-		WHERE device_idx = ? AND sequence = ?
+		UPDATE files SET local_flags = CASE WHEN device_idx = ? AND sequence = ? THEN ? ELSE local_flags & ? END
+		WHERE name_idx = (SELECT idx FROM file_names WHERE name = ?) AND ((device_idx = ? AND sequence = ?) OR local_flags & ? != 0)
 	`)
 	if err != nil {
 		return wrap(err)
 	}
-	if _, err := upStmt.Exec(global.LocalFlags, global.DeviceIdx, global.Sequence); err != nil {
-		return wrap(err)
-	}
-
-	// Clear the need and global flags on all other entries
-	//nolint:sqlclosecheck
-	upStmt, err = txp.Preparex(`
-		UPDATE files SET local_flags = local_flags & ?
-		WHERE name_idx = (SELECT idx FROM file_names WHERE name = ?) AND sequence != ? AND local_flags & ? != 0
-	`)
-	if err != nil {
-		return wrap(err, "prepare update")
-	}
-	if _, err := upStmt.Exec(^(protocol.FlagLocalNeeded | protocol.FlagLocalGlobal), global.Name, global.Sequence, protocol.FlagLocalNeeded|protocol.FlagLocalGlobal); err != nil {
+	if _, err := upStmt.Exec(global.DeviceIdx, global.Sequence, global.LocalFlags, ^(protocol.FlagLocalNeeded | protocol.FlagLocalGlobal), global.Name, global.DeviceIdx, global.Sequence, protocol.FlagLocalNeeded|protocol.FlagLocalGlobal); err != nil {
 		return wrap(err)
 	}
 

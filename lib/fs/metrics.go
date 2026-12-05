@@ -8,6 +8,7 @@ package fs
 
 import (
 	"context"
+	"sync"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -83,20 +84,60 @@ const (
 
 type metricsFS struct {
 	next Filesystem
+
+	// mu guards root and counters. The cached counters are the
+	// prometheus.Counter children for (root, op), so the per-operation
+	// accounting below needs no label hashing or vector lookup. The
+	// counters are held behind a pointer so the closure returned by
+	// account captures a single word instead of three interfaces.
+	mu       sync.Mutex
+	root     string
+	counters map[string]*[3]prometheus.Counter
 }
 
 var _ Filesystem = (*metricsFS)(nil)
 
 func (m *metricsFS) account(op string) func(bytes int) {
 	t0 := time.Now()
-	root := m.next.URI()
+	m.mu.Lock()
+	if m.counters == nil {
+		m.counters = make(map[string]*[3]prometheus.Counter)
+		// The root of the wrapped filesystem never changes.
+		m.root = m.next.URI()
+	}
+	counters, ok := m.counters[op]
+	if !ok {
+		counters = &[3]prometheus.Counter{
+			metricTotalOperationSeconds.WithLabelValues(m.root, op),
+			metricTotalOperationsCount.WithLabelValues(m.root, op),
+			nil,
+		}
+		// Only read, readat, write and writeat ever account bytes
+		// (every other caller passes -1). Resolving the bytes child
+		// here for other operations would create a zero-valued
+		// series that the old code never exposed, so leave it nil
+		// and let the closure below resolve it on demand instead.
+		if op == metricOpRead || op == metricOpReadAt || op == metricOpWrite || op == metricOpWriteAt {
+			counters[2] = metricTotalBytesCount.WithLabelValues(m.root, op)
+		}
+		m.counters[op] = counters
+	}
+	m.mu.Unlock()
 	return func(bytes int) {
 		if dur := time.Since(t0).Seconds(); dur > 0 {
-			metricTotalOperationSeconds.WithLabelValues(root, op).Add(dur)
+			counters[0].Add(dur)
 		}
-		metricTotalOperationsCount.WithLabelValues(root, op).Inc()
+		counters[1].Inc()
 		if bytes >= 0 {
-			metricTotalBytesCount.WithLabelValues(root, op).Add(float64(bytes))
+			if counters[2] != nil {
+				counters[2].Add(float64(bytes))
+			} else {
+				// Unreachable with the current callers, but keeps
+				// the old behaviour (create the child on first
+				// use) if a future caller accounts bytes for
+				// another operation.
+				metricTotalBytesCount.WithLabelValues(m.root, op).Add(float64(bytes))
+			}
 		}
 	}
 }

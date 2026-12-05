@@ -15,7 +15,6 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
-	"github.com/syncthing/syncthing/internal/protoutil"
 	"github.com/syncthing/syncthing/lib/fs"
 	"github.com/syncthing/syncthing/lib/osutil"
 	"github.com/syncthing/syncthing/lib/protocol"
@@ -382,14 +381,15 @@ func writeEncryptionTrailer(file protocol.FileInfo, writer io.WriterAt) (int64, 
 	wireFile := file
 	wireFile.Name = osutil.NormalizedFilename(wireFile.Name)
 
-	trailerSize := encryptionTrailerSize(wireFile)
-	bs := make([]byte, trailerSize)
-	n, err := protoutil.MarshalTo(bs, wireFile.ToWire(false))
+	// Marshal the trailer once; previously the wire representation was
+	// built twice, once to measure it and once to marshal it.
+	bs, err := proto.Marshal(wireFile.ToWire(false))
 	if err != nil {
 		return 0, err
 	}
-	binary.BigEndian.PutUint32(bs[n:], uint32(n)) //nolint:gosec
-	bs = bs[:n+4]
+	trailerSize := int64(len(bs)) + 4
+	bs = append(bs, 0, 0, 0, 0)
+	binary.BigEndian.PutUint32(bs[len(bs)-4:], uint32(len(bs)-4)) //nolint:gosec
 
 	if _, err := writer.WriteAt(bs, wireFile.Size); err != nil {
 		return 0, err
@@ -398,8 +398,12 @@ func writeEncryptionTrailer(file protocol.FileInfo, writer io.WriterAt) (int64, 
 	return trailerSize, nil
 }
 
+// encryptionTrailerSize returns the size of the trailer that
+// writeEncryptionTrailer would write for file, without building the wire
+// representation. It is used to reserve space for the trailer when the
+// temporary file is truncated, before the trailer itself is written.
 func encryptionTrailerSize(file protocol.FileInfo) int64 {
-	return int64(proto.Size(file.ToWire(false))) + 4 // XXX: Inefficient
+	return int64(file.WireSize()) + 4
 }
 
 // Progress returns the momentarily progress for the puller

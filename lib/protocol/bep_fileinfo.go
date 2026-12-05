@@ -187,6 +187,107 @@ func (f *FileInfo) ToWire(withInternalFields bool) *bep.FileInfo {
 	return w
 }
 
+// WireSize returns the size of f as serialized by ToWire(false), without
+// building the wire representation. ToWire allocates a new message plus one
+// message per block, version counter and platform entry, just to measure
+// it; this computes the same number directly from the native struct.
+//
+// It must stay in sync with ToWire and the FileInfo message in
+// proto/bep/bep.proto. TestFileInfoWireSize verifies it against proto.Size
+// on every run, including randomized inputs.
+//
+// The encoding is proto3: scalar fields holding their zero value are
+// omitted, message fields are present when non-nil, and every field costs
+// its tag (a varint) plus its value.
+func (f *FileInfo) WireSize() int {
+	if f.truncated && !(f.IsDeleted() || f.IsInvalid() || f.IsIgnored()) {
+		panic("bug: must not serialize truncated file info")
+	}
+	size := 0
+	size += protoStringFieldSize(1, f.Name)
+	size += protoVarintFieldSize(2, uint64(f.Type))
+	size += protoVarintFieldSize(3, uint64(f.Size))
+	size += protoVarintFieldSize(4, uint64(f.Permissions))
+	size += protoVarintFieldSize(5, uint64(f.ModifiedS))
+	size += protoBoolFieldSize(6, f.Deleted)
+	size += protoBoolFieldSize(7, f.IsInvalid())
+	size += protoBoolFieldSize(8, f.NoPermissions)
+	size += protoMessageFieldSize(9, f.Version.wireSize())
+	size += protoVarintFieldSize(10, uint64(f.Sequence))
+	size += protoVarintFieldSize(11, uint64(int64(f.ModifiedNs)))
+	size += protoVarintFieldSize(12, uint64(f.ModifiedBy))
+	size += protoVarintFieldSize(13, uint64(int64(f.RawBlockSize)))
+	size += protoMessageFieldSize(14, f.Platform.wireSize())
+	for i := range f.Blocks {
+		size += protoMessageFieldSize(16, f.Blocks[i].wireSize())
+	}
+	size += protoBytesFieldSize(17, f.SymlinkTarget)
+	size += protoBytesFieldSize(18, f.BlocksHash)
+	size += protoBytesFieldSize(19, f.Encrypted)
+	size += protoBytesFieldSize(20, f.PreviousBlocksHash)
+	return size
+}
+
+// protoVarintSize returns the number of bytes needed to encode v as a
+// protobuf varint.
+func protoVarintSize(v uint64) int {
+	n := 1
+	for v >= 0x80 {
+		v >>= 7
+		n++
+	}
+	return n
+}
+
+// protoTagSize returns the number of bytes needed to encode the tag for
+// field fieldNum with the given wire type.
+func protoTagSize(fieldNum int, wireType uint64) int {
+	return protoVarintSize(uint64(fieldNum<<3) | wireType)
+}
+
+// protoVarintFieldSize returns the encoded size of a varint field, or zero
+// if the value is the proto3 zero value and the field is omitted.
+func protoVarintFieldSize(fieldNum int, v uint64) int {
+	if v == 0 {
+		return 0
+	}
+	return protoTagSize(fieldNum, 0) + protoVarintSize(v)
+}
+
+// protoBoolFieldSize returns the encoded size of a bool field, or zero if
+// false.
+func protoBoolFieldSize(fieldNum int, v bool) int {
+	if !v {
+		return 0
+	}
+	return protoTagSize(fieldNum, 0) + 1
+}
+
+// protoBytesFieldSize returns the encoded size of a bytes or string field
+// of the given length, or zero if empty.
+func protoBytesFieldSize(fieldNum int, b []byte) int {
+	if len(b) == 0 {
+		return 0
+	}
+	return protoTagSize(fieldNum, 2) + protoVarintSize(uint64(len(b))) + len(b)
+}
+
+// protoStringFieldSize returns the encoded size of a string field, or zero
+// if empty.
+func protoStringFieldSize(fieldNum int, s string) int {
+	if len(s) == 0 {
+		return 0
+	}
+	return protoTagSize(fieldNum, 2) + protoVarintSize(uint64(len(s))) + len(s)
+}
+
+// protoMessageFieldSize returns the encoded size of a message field with
+// the given already computed content size. The caller is responsible for
+// omitting the field entirely when the message is nil.
+func protoMessageFieldSize(fieldNum int, size int) int {
+	return protoTagSize(fieldNum, 2) + protoVarintSize(uint64(size)) + size
+}
+
 func (f *FileInfo) InConflictWith(previous FileInfo) bool {
 	if f.Version.GreaterEqual(previous.Version) {
 		// If the new file is strictly greater in the ordering than the
@@ -621,6 +722,12 @@ func (b BlockInfo) ToWire() *bep.BlockInfo {
 	}
 }
 
+// wireSize returns the size of b as serialized by ToWire. See
+// FileInfo.WireSize.
+func (b BlockInfo) wireSize() int {
+	return protoVarintFieldSize(1, uint64(b.Offset)) + protoVarintFieldSize(2, uint64(int64(int32(b.Size)))) + protoBytesFieldSize(3, b.Hash)
+}
+
 func BlockInfoFromWire(w *bep.BlockInfo) BlockInfo {
 	return BlockInfo{
 		Hash:   w.Hash,
@@ -780,6 +887,37 @@ func (p *PlatformData) toWire() *bep.PlatformData {
 	}
 }
 
+// wireSize returns the size of p as serialized by toWire. See
+// FileInfo.WireSize.
+func (p *PlatformData) wireSize() int {
+	size := 0
+	if p.Unix != nil {
+		size += protoMessageFieldSize(1, p.Unix.wireSize())
+	}
+	if p.Windows != nil {
+		size += protoMessageFieldSize(2, windowsDataWireSize(p.Windows))
+	}
+	if p.Linux != nil {
+		size += protoMessageFieldSize(3, p.Linux.wireSize())
+	}
+	if p.Darwin != nil {
+		size += protoMessageFieldSize(4, p.Darwin.wireSize())
+	}
+	if p.FreeBSD != nil {
+		size += protoMessageFieldSize(5, p.FreeBSD.wireSize())
+	}
+	if p.NetBSD != nil {
+		size += protoMessageFieldSize(6, p.NetBSD.wireSize())
+	}
+	return size
+}
+
+// windowsDataWireSize returns the size of w as serialized. WindowsData is
+// an alias for the generated type, so it cannot carry methods.
+func windowsDataWireSize(w *bep.WindowsData) int {
+	return protoStringFieldSize(1, w.OwnerName) + protoBoolFieldSize(2, w.OwnerIsGroup)
+}
+
 func platformDataFromWire(w *bep.PlatformData) PlatformData {
 	if w == nil {
 		return PlatformData{}
@@ -816,6 +954,12 @@ func (u *UnixData) toWire() *bep.UnixData {
 	}
 }
 
+// wireSize returns the size of u as serialized by toWire. The caller must
+// have checked that u is not nil. See FileInfo.WireSize.
+func (u *UnixData) wireSize() int {
+	return protoStringFieldSize(1, u.OwnerName) + protoStringFieldSize(2, u.GroupName) + protoVarintFieldSize(3, uint64(int64(u.UID))) + protoVarintFieldSize(4, uint64(int64(u.GID)))
+}
+
 func unixDataFromWire(w *bep.UnixData) *UnixData {
 	if w == nil {
 		return nil
@@ -847,6 +991,16 @@ func (x *XattrData) toWire() *bep.XattrData {
 	}
 }
 
+// wireSize returns the size of x as serialized by toWire. The caller must
+// have checked that x is not nil. See FileInfo.WireSize.
+func (x *XattrData) wireSize() int {
+	size := 0
+	for i := range x.Xattrs {
+		size += protoMessageFieldSize(1, x.Xattrs[i].wireSize())
+	}
+	return size
+}
+
 func xattrDataFromWire(w *bep.XattrData) *XattrData {
 	if w == nil {
 		return nil
@@ -869,6 +1023,12 @@ func (a Xattr) toWire() *bep.Xattr {
 		Name:  a.Name,
 		Value: a.Value,
 	}
+}
+
+// wireSize returns the size of a as serialized by toWire. See
+// FileInfo.WireSize.
+func (a Xattr) wireSize() int {
+	return protoStringFieldSize(1, a.Name) + protoBytesFieldSize(2, a.Value)
 }
 
 func xattrFromWire(w *bep.Xattr) Xattr {

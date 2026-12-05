@@ -170,7 +170,7 @@ func (v Vector) Merge(b Vector) Vector {
 	var vi, bi int
 	for bi < len(b.Counters) {
 		if vi == len(v.Counters) {
-			// We have reach the end of v, all that remains are appends
+			// We've reach the end of v, all that remains are appends
 			return Vector{Counters: append(v.Counters, b.Counters[bi:]...)}
 		}
 
@@ -213,18 +213,21 @@ func (v Vector) Equal(b Vector) bool {
 // LesserEqual returns true when the two vectors are equivalent or v is Lesser
 // than b.
 func (v Vector) LesserEqual(b Vector) bool {
-	return v.Compare(b) == Lesser || v.Compare(b) == Equal
+	comp := v.Compare(b)
+	return comp == Lesser || comp == Equal
 }
 
 // GreaterEqual returns true when the two vectors are equivalent or v is Greater
 // than b.
 func (v Vector) GreaterEqual(b Vector) bool {
-	return v.Compare(b) == Greater || v.Compare(b) == Equal
+	comp := v.Compare(b)
+	return comp == Greater || comp == Equal
 }
 
 // Concurrent returns true when the two vectors are concurrent.
 func (v Vector) Concurrent(b Vector) bool {
-	return v.Compare(b) == ConcurrentGreater || v.Compare(b) == ConcurrentLesser
+	comp := v.Compare(b)
+	return comp == ConcurrentGreater || comp == ConcurrentLesser
 }
 
 // Counter returns the current value of the given counter ID.

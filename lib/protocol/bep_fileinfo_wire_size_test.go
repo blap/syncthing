@@ -1,0 +1,248 @@
+// Copyright (C) 2026 The Syncthing Authors.
+//
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this file,
+// You can obtain one at https://mozilla.org/MPL/2.0/.
+
+package protocol
+
+import (
+	"math/rand"
+	"testing"
+
+	"google.golang.org/protobuf/proto"
+
+	"github.com/syncthing/syncthing/internal/gen/bep"
+)
+
+// wireSizeSink keeps benchmark results from being optimized away.
+var wireSizeSink int
+
+func TestFileInfoWireSize(t *testing.T) {
+	cases := map[string]FileInfo{
+		"empty": {},
+		"file": {
+			Name:         "foo/bar.txt",
+			Size:         12345,
+			ModifiedS:    1700000000,
+			ModifiedNs:   123456789,
+			ModifiedBy:   42,
+			Version:      Vector{Counters: []Counter{{ID: 1, Value: 2}}},
+			Sequence:     7,
+			Permissions:  0o644,
+			RawBlockSize: 128 << 10,
+			Type:         FileInfoTypeFile,
+			Blocks: []BlockInfo{
+				{Hash: make([]byte, 32), Offset: 0, Size: 128 << 10},
+				{Hash: make([]byte, 32), Offset: 128 << 10, Size: 12345},
+			},
+			BlocksHash: make([]byte, 32),
+		},
+		"zero valued fields are omitted": {
+			Name:        "x",
+			Version:     Vector{Counters: []Counter{{ID: 0, Value: 0}}},
+			Blocks:      []BlockInfo{{}},
+			Permissions: 0,
+		},
+		"negative int32 fields use ten byte varints": {
+			Name:       "x",
+			ModifiedNs: -1,
+		},
+		"directory": {
+			Name:        "somedir",
+			Type:        FileInfoTypeDirectory,
+			Permissions: 0o755,
+			Version:     Vector{Counters: []Counter{{ID: 123456789, Value: 987654321}}},
+		},
+		"symlink": {
+			Name:          "link",
+			Type:          FileInfoTypeSymlink,
+			SymlinkTarget: []byte("target/path"),
+		},
+		"deleted": {
+			Name:    "gone.txt",
+			Deleted: true,
+			Version: Vector{Counters: []Counter{{ID: 5, Value: 9}}},
+		},
+		"invalid and ignored": {
+			Name:       "bad",
+			LocalFlags: FlagLocalUnsupported | FlagLocalIgnored,
+		},
+		"no permissions": {
+			Name:          "noperm",
+			NoPermissions: true,
+		},
+		"encrypted": {
+			Name:      "secret",
+			Encrypted: make([]byte, 48),
+			Blocks: []BlockInfo{
+				{Hash: make([]byte, 48), Offset: 0, Size: 128 << 10},
+			},
+			PreviousBlocksHash: make([]byte, 32),
+		},
+		"full platform data": {
+			Name: "withmeta",
+			Platform: PlatformData{
+				Unix:    &UnixData{OwnerName: "alice", GroupName: "staff", UID: 501, GID: 20},
+				Windows: &bep.WindowsData{OwnerName: `DOMAIN\bob`, OwnerIsGroup: true},
+				Linux:   &XattrData{Xattrs: []Xattr{{Name: "user.foo", Value: []byte("bar")}, {Name: "user.empty"}}},
+				Darwin:  &XattrData{},
+				FreeBSD: &XattrData{Xattrs: []Xattr{{Name: "a", Value: []byte{0, 1, 2}}}},
+			},
+		},
+		"empty platform data": {
+			Name:     "noplatform",
+			Platform: PlatformData{},
+		},
+		"many blocks": func() FileInfo {
+			f := FileInfo{Name: "big.bin", Size: 1 << 30, RawBlockSize: 128 << 10}
+			for i := 0; i < 8192; i++ {
+				f.Blocks = append(f.Blocks, BlockInfo{Hash: make([]byte, 32), Offset: int64(i) * (128 << 10), Size: 128 << 10})
+			}
+			return f
+		}(),
+	}
+
+	for name, f := range cases {
+		t.Run(name, func(t *testing.T) {
+			checkWireSize(t, f)
+		})
+	}
+}
+
+func TestFileInfoWireSizeRandom(t *testing.T) {
+	rng := rand.New(rand.NewSource(1))
+	for i := 0; i < 500; i++ {
+		checkWireSize(t, randomFileInfo(rng))
+	}
+}
+
+func checkWireSize(t *testing.T, f FileInfo) {
+	t.Helper()
+	want := proto.Size(f.ToWire(false))
+	if got := f.WireSize(); got != want {
+		t.Fatalf("WireSize() = %d, proto.Size(ToWire(false)) = %d\n%+v", got, want, f)
+	}
+	bs, err := proto.Marshal(f.ToWire(false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := f.WireSize(); got != len(bs) {
+		t.Fatalf("WireSize() = %d, len(proto.Marshal(ToWire(false))) = %d", got, len(bs))
+	}
+}
+
+func randomFileInfo(rng *rand.Rand) FileInfo {
+	pick := func(options ...int) int {
+		return options[rng.Intn(len(options))]
+	}
+	randBytes := func(n int) []byte {
+		if n == 0 {
+			return nil
+		}
+		b := make([]byte, n)
+		_, _ = rng.Read(b)
+		return b
+	}
+	f := FileInfo{
+		Name:               []string{"", "a", "dir/file with spaces.txt", "ünïcode/fïle"}[rng.Intn(4)],
+		Size:               int64(pick(0, 1, 12345, 1<<30)),
+		ModifiedS:          int64(pick(0, 1, 1700000000)),
+		ModifiedNs:         int32(pick(0, 1, 999999999, -1)),
+		ModifiedBy:         ShortID(pick(0, 1, 42)),
+		Sequence:           int64(pick(0, 1, 100)),
+		Permissions:        uint32(pick(0, 0o644, 0o755, 0o777)),
+		RawBlockSize:       int32(pick(0, 128<<10, 256<<10)),
+		Type:               FileInfoType(pick(0, 1, 4)),
+		Deleted:            rng.Intn(2) == 0,
+		NoPermissions:      rng.Intn(2) == 0,
+		SymlinkTarget:      randBytes(pick(0, 0, 5)),
+		BlocksHash:         randBytes(pick(0, 0, 32)),
+		PreviousBlocksHash: randBytes(pick(0, 0, 32)),
+		Encrypted:          randBytes(pick(0, 0, 48)),
+	}
+	if rng.Intn(2) == 0 {
+		f.LocalFlags = FlagLocal(rng.Intn(1 << 7))
+	}
+	for i := 0; i < rng.Intn(4); i++ {
+		f.Version.Counters = append(f.Version.Counters, Counter{
+			ID:    ShortID(pick(0, 1, 123456789)),
+			Value: uint64(pick(0, 1, 1000000)),
+		})
+	}
+	for i := 0; i < rng.Intn(9); i++ {
+		f.Blocks = append(f.Blocks, BlockInfo{
+			Hash:   randBytes(pick(0, 0, 32, 48)),
+			Offset: int64(pick(0, 1, 1<<20)),
+			Size:   pick(0, 1, 128<<10),
+		})
+	}
+	if rng.Intn(2) == 0 {
+		f.Platform.Unix = &UnixData{
+			OwnerName: []string{"", "alice"}[rng.Intn(2)],
+			GroupName: []string{"", "staff"}[rng.Intn(2)],
+			UID:       pick(0, 1, 501, -1),
+			GID:       pick(0, 1, 20, -1),
+		}
+	}
+	if rng.Intn(2) == 0 {
+		f.Platform.Windows = &bep.WindowsData{
+			OwnerName:    []string{"", "bob"}[rng.Intn(2)],
+			OwnerIsGroup: rng.Intn(2) == 0,
+		}
+	}
+	if rng.Intn(2) == 0 {
+		x := &XattrData{}
+		for i := 0; i < rng.Intn(3); i++ {
+			x.Xattrs = append(x.Xattrs, Xattr{Name: []string{"", "user.x"}[rng.Intn(2)], Value: randBytes(pick(0, 0, 4))})
+		}
+		f.Platform.Linux = x
+	}
+	if rng.Intn(2) == 0 {
+		x := &XattrData{}
+		for i := 0; i < rng.Intn(3); i++ {
+			x.Xattrs = append(x.Xattrs, Xattr{Name: "com.apple.x", Value: randBytes(pick(0, 0, 4))})
+		}
+		f.Platform.Darwin = x
+	}
+	return f
+}
+
+func benchmarkFileInfo() FileInfo {
+	f := FileInfo{
+		Name:         "some/large/file.bin",
+		Size:         1 << 30,
+		ModifiedS:    1700000000,
+		ModifiedNs:   123456789,
+		Version:      Vector{Counters: []Counter{{ID: 12345, Value: 6789}, {ID: 98765, Value: 4321}}},
+		Sequence:     42,
+		Permissions:  0o644,
+		RawBlockSize: 128 << 10,
+		Platform: PlatformData{
+			Unix:  &UnixData{OwnerName: "alice", GroupName: "staff", UID: 501, GID: 20},
+			Linux: &XattrData{Xattrs: []Xattr{{Name: "user.foo", Value: []byte("bar")}}},
+		},
+	}
+	for i := 0; i < 8192; i++ {
+		f.Blocks = append(f.Blocks, BlockInfo{Hash: make([]byte, 32), Offset: int64(i) * (128 << 10), Size: 128 << 10})
+	}
+	return f
+}
+
+func BenchmarkFileInfoWireSize(b *testing.B) {
+	f := benchmarkFileInfo()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		wireSizeSink = f.WireSize()
+	}
+}
+
+func BenchmarkFileInfoWireSizeViaToWire(b *testing.B) {
+	f := benchmarkFileInfo()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		wireSizeSink = proto.Size(f.ToWire(false))
+	}
+}

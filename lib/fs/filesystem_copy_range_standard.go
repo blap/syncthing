@@ -9,32 +9,60 @@ package fs
 import (
 	"errors"
 	"io"
+	"sync"
 )
 
 func init() {
 	registerCopyRangeImplementation(CopyRangeMethodStandard, copyRangeStandard)
 }
 
+// copyRangeBufferSize is the chunk size used by the standard copy method.
+// Large enough for efficient sequential I/O, small enough that keeping a
+// few of them around in the pool below is cheap.
+const copyRangeBufferSize = 1 << 20
+
+// copyRangeBuffers holds reusable buffers for the standard copy method, so
+// copying does not allocate a fresh multi-megabyte buffer on every call.
+// The buffers are only used with ReadAt/WriteAt, which do not move the
+// file offsets, so a buffer can safely be reused across calls.
+var copyRangeBuffers = sync.Pool{
+	New: func() any {
+		return make([]byte, copyRangeBufferSize)
+	},
+}
+
 func copyRangeStandard(src, dst File, srcOffset, dstOffset, size int64) error {
-	const bufSize = 4 << 20
+	if size <= 0 {
+		return nil
+	}
 
-	buf := make([]byte, bufSize)
+	// This is the portable fallback, used where no kernel accelerated
+	// method is available and as the last resort of AllWithFallback. The
+	// accelerated methods (copy_file_range, sendfile, ioctl, duplicate
+	// extents) are registered separately and tried before this one.
+	//
+	// Using os.File.ReadFrom here would require moving the file offsets
+	// with Seek, which CopyRange promises not to do, and which would race
+	// with concurrent ReadAt users of the same file. So this stays a
+	// position independent ReadAt/WriteAt loop; its cost used to be a
+	// fresh 4 MiB allocation per call, which the pooled buffer removes.
+	buf := copyRangeBuffers.Get().([]byte)
+	defer copyRangeBuffers.Put(buf)
 
-	// TODO: In go 1.15, we should use file.ReadFrom that uses copy_file_range underneath.
-
-	// ReadAt and WriteAt does not modify the position of the file.
+	// ReadAt and WriteAt do not modify the position of the file.
 	for size > 0 {
-		if size < bufSize {
-			buf = buf[:size]
+		chunk := buf
+		if size < int64(len(chunk)) {
+			chunk = chunk[:size]
 		}
-		n, err := src.ReadAt(buf, srcOffset)
+		n, err := src.ReadAt(chunk, srcOffset)
 		if err != nil {
 			if errors.Is(err, io.EOF) {
 				return io.ErrUnexpectedEOF
 			}
 			return err
 		}
-		if _, err = dst.WriteAt(buf[:n], dstOffset); err != nil {
+		if _, err = dst.WriteAt(chunk[:n], dstOffset); err != nil {
 			return err
 		}
 		srcOffset += int64(n)

@@ -55,9 +55,6 @@ func (s *folderDB) GetGlobalAvailability(file string) ([]protocol.DeviceID, erro
 		WHERE n.name = ? AND g.local_flags & {{.FlagLocalGlobal}} != 0 AND f.device_idx != {{.LocalDeviceIdx}} AND f.local_flags & {{.LocalInvalidFlags}} = 0
 		ORDER BY d.device_id
 	`).Select(&devStrs, file)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
-	}
 	if err != nil {
 		return nil, wrap(err)
 	}

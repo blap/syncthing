@@ -31,6 +31,26 @@ func New(max int) *Semaphore {
 }
 
 func (s *Semaphore) TakeWithContext(ctx context.Context, size int) error {
+	// Fast path: if a slot is free right now, take it without spawning a
+	// goroutine and channel, like Take does. Mirrors the checks in
+	// takeInner: an already-cancelled context fails first, and size is
+	// capped at the maximum.
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	default:
+	}
+	s.mut.Lock()
+	if size > s.max {
+		size = s.max
+	}
+	if size <= s.available {
+		s.available -= size
+		s.mut.Unlock()
+		return nil
+	}
+	s.mut.Unlock()
+
 	done := make(chan struct{})
 	var err error
 	go func() {

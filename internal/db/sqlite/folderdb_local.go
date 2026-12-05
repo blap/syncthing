@@ -83,11 +83,11 @@ func (s *folderDB) AllLocalFilesWithPrefix(device protocol.DeviceID, prefix stri
 	end := prefixEnd(prefix)
 
 	it, errFn := iterStructs[indirectFI](s.stmt(`
-		SELECT fi.fiprotobuf, bl.blprotobuf FROM fileinfos fi
-		INNER JOIN files f on fi.sequence = f.sequence
+		SELECT fi.fiprotobuf, bl.blprotobuf FROM file_names n
+		CROSS JOIN files f ON f.name_idx = n.idx
+		INNER JOIN fileinfos fi ON fi.sequence = f.sequence
 		LEFT JOIN blocklists bl ON bl.blocklist_hash = f.blocklist_hash
 		INNER JOIN devices d ON d.idx = f.device_idx
-		INNER JOIN file_names n ON f.name_idx = n.idx
 		WHERE d.device_id = ? AND n.name >= ? AND n.name < ?
 	`).Queryx(device.String(), prefix, end))
 	return itererr.Map(it, errFn, indirectFI.FileInfo)

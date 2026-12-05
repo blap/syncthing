@@ -8,6 +8,7 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -442,10 +443,16 @@ func (c *configMuxBuilder) adjustLDAP(w http.ResponseWriter, r *http.Request, ld
 
 // Unmarshals the content of the given body and stores it in to (i.e. to must be a pointer).
 func unmarshalTo(body io.ReadCloser, to any) error {
-	bs, err := io.ReadAll(body)
+	// Bounded read (see maxRequestBodySize): an unbounded body used to
+	// be allocated in full. Reading one byte past the limit detects an
+	// oversized body instead of silently truncating it.
+	bs, err := io.ReadAll(io.LimitReader(body, maxRequestBodySize+1))
 	body.Close()
 	if err != nil {
 		return err
+	}
+	if len(bs) > maxRequestBodySize {
+		return errors.New("request body too large")
 	}
 	return json.Unmarshal(bs, to)
 }

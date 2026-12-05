@@ -13,6 +13,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base32"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -83,6 +84,24 @@ const (
 	maxEventSubs          = 32
 	defaultEventTimeout   = time.Minute
 	httpsCertLifetimeDays = 820
+	// maxRequestBodySize bounds how much a single API request body may
+	// allocate: the unbounded io.ReadAll calls used to read the whole
+	// body into memory. 1 MiB is far above any legitimate payload here
+	// (config JSON, ignore lists and version-restore maps are at most
+	// tens to low hundreds of KiB in practice), while a larger body is
+	// either a mistake or abuse. Login has its own, smaller cap
+	// (maxLoginRequestSize).
+	maxRequestBodySize = 1 << 20
+	// maxRandomStringLength bounds /rest/svc/random/string: rand.String
+	// grows a builder by the requested length, so an unbounded length
+	// allocates arbitrarily much memory for a string nobody needs
+	// longer than this.
+	maxRandomStringLength = 1024
+	// maxCPUProfileDuration bounds /rest/system/cpu: an unbounded
+	// duration pins a handler (and the client connection) for hours.
+	// 60s is twice the default profile length and already longer than
+	// most clients will wait for a single request.
+	maxCPUProfileDuration = time.Minute
 )
 
 type service struct {
@@ -1055,8 +1074,9 @@ func (s *service) postSystemShutdown(w http.ResponseWriter, _ *http.Request) {
 
 func (*service) flushResponse(resp string, w http.ResponseWriter) {
 	w.Write([]byte(resp + "\n"))
-	f := w.(http.Flusher)
-	f.Flush()
+	if f, ok := w.(http.Flusher); ok {
+		f.Flush()
+	}
 }
 
 func (s *service) getSystemStatus(w http.ResponseWriter, _ *http.Request) {
@@ -1104,7 +1124,9 @@ func (s *service) getSystemError(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (*service) postSystemError(_ http.ResponseWriter, r *http.Request) {
-	bs, _ := io.ReadAll(r.Body)
+	// Bounded read: the error report is logged, so truncating an
+	// oversized body is harmless, but the allocation must stay bounded.
+	bs, _ := io.ReadAll(io.LimitReader(r.Body, maxRequestBodySize))
 	r.Body.Close()
 	slog.Error("External error report", slogutil.Error(string(bs)))
 }
@@ -1323,7 +1345,7 @@ func (s *service) getReport(w http.ResponseWriter, r *http.Request) {
 func (*service) getRandomString(w http.ResponseWriter, r *http.Request) {
 	length := 32
 	if val, _ := strconv.Atoi(r.URL.Query().Get("length")); val > 0 {
-		length = val
+		length = min(val, maxRandomStringLength)
 	}
 	str := rand.String(length)
 
@@ -1346,10 +1368,14 @@ func (s *service) getDBIgnores(w http.ResponseWriter, r *http.Request) {
 func (s *service) postDBIgnores(w http.ResponseWriter, r *http.Request) {
 	qs := r.URL.Query()
 
-	bs, err := io.ReadAll(r.Body)
+	bs, err := io.ReadAll(io.LimitReader(r.Body, maxRequestBodySize+1))
 	r.Body.Close()
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if len(bs) > maxRequestBodySize {
+		http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
 		return
 	}
 
@@ -1397,8 +1423,9 @@ func (*service) getEvents(w http.ResponseWriter, r *http.Request, eventSub event
 	// that it should not be retried. Must set Content-Type header before
 	// flushing.
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	f := w.(http.Flusher)
-	f.Flush()
+	if f, ok := w.(http.Flusher); ok {
+		f.Flush()
+	}
 
 	// If there are no events available return an empty slice, as this gets serialized as `[]`
 	evs := eventSub.Since(since, []events.Event{}, timeout)
@@ -1678,10 +1705,14 @@ func (s *service) getFolderVersions(w http.ResponseWriter, r *http.Request) {
 func (s *service) postFolderVersionsRestore(w http.ResponseWriter, r *http.Request) {
 	qs := r.URL.Query()
 
-	bs, err := io.ReadAll(r.Body)
+	bs, err := io.ReadAll(io.LimitReader(r.Body, maxRequestBodySize+1))
 	r.Body.Close()
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if len(bs) > maxRequestBodySize {
+		http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
 		return
 	}
 
@@ -1813,6 +1844,9 @@ func (*service) getCPUProf(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		duration = 30 * time.Second
 	}
+	if duration > maxCPUProfileDuration {
+		duration = maxCPUProfileDuration
+	}
 
 	filename := fmt.Sprintf("syncthing-cpu-%s-%s-%s-%s.pprof", runtime.GOOS, runtime.GOARCH, build.Version, time.Now().Format("150405")) // hhmmss
 
@@ -1848,9 +1882,131 @@ func toJsonFileInfoSlice(fs []protocol.FileInfo) []jsonFileInfo {
 type jsonFileInfo protocol.FileInfo
 
 func (f jsonFileInfo) MarshalJSON() ([]byte, error) {
-	m := fileIntfJSONMap(protocol.FileInfo(f))
-	m.NumBlocks = len(f.Blocks)
-	return json.Marshal(m)
+	pf := protocol.FileInfo(f)
+	// Build the JSON directly into a buffer, in the same field order as
+	// fileIntfJSON, instead of marshaling that struct through
+	// encoding/json (which allocates an internal buffer that the outer
+	// encoder then copies again). The output must stay byte-identical
+	// to json.Marshal(fileIntfJSON{...}); see TestJsonFileInfoGolden.
+	//
+	// Two fields need care:
+	// - Name is the only free-form string and must go through
+	//   json.Marshal: encoding/json escapes <, > and & (and U+2028/29)
+	//   and renders control characters as \u00xx, which
+	//   strconv.AppendQuote does not.
+	// - Modified is a time.Time: AppendFormat(RFC3339Nano) is only
+	//   valid for years in [0, 9999]; outside that range preserve the
+	//   error time.Time.MarshalJSON returns instead of emitting
+	//   invalid JSON.
+	name, err := json.Marshal(pf.Name)
+	if err != nil {
+		return nil, err
+	}
+	platform, err := json.Marshal(pf.Platform)
+	if err != nil {
+		return nil, err
+	}
+	mt := pf.ModTime()
+	if y := mt.Year(); y < 0 || y >= 10000 {
+		_, err := mt.MarshalJSON()
+		return nil, err
+	}
+
+	buf := make([]byte, 0, 400+len(name)+len(platform)+32*len(pf.Version.Counters))
+	buf = append(buf, `{"name":`...)
+	buf = append(buf, name...)
+	// The type is a FILE_INFO_TYPE_* enum name (letters, digits and
+	// underscores only), so AppendQuote renders it exactly like
+	// encoding/json would.
+	buf = append(buf, `,"type":`...)
+	buf = strconv.AppendQuote(buf, pf.FileType().String())
+	buf = append(buf, `,"size":`...)
+	buf = strconv.AppendInt(buf, pf.Size, 10)
+	buf = append(buf, `,"deleted":`...)
+	buf = strconv.AppendBool(buf, pf.IsDeleted())
+	buf = append(buf, `,"invalid":`...)
+	buf = strconv.AppendBool(buf, pf.IsInvalid())
+	buf = append(buf, `,"ignored":`...)
+	buf = strconv.AppendBool(buf, pf.IsIgnored())
+	buf = append(buf, `,"mustRescan":`...)
+	buf = strconv.AppendBool(buf, pf.MustRescan())
+	buf = append(buf, `,"noPermissions":`...)
+	buf = strconv.AppendBool(buf, !pf.HasPermissionBits())
+	buf = append(buf, `,"modified":`...)
+	buf = append(buf, '"')
+	buf = mt.AppendFormat(buf, time.RFC3339Nano)
+	buf = append(buf, '"')
+	// ModifiedBy is a ShortID: same rendering as ShortID.String
+	// (base32 of the 8 big-endian bytes, truncated to 7 chars; 0 is "").
+	buf = append(buf, `,"modifiedBy":`...)
+	buf = append(buf, '"')
+	if mb := pf.FileModifiedBy(); mb != 0 {
+		var id [8]byte
+		binary.BigEndian.PutUint64(id[:], uint64(mb))
+		var enc [16]byte
+		base32.StdEncoding.Encode(enc[:], id[:])
+		buf = append(buf, enc[:protocol.ShortIDStringLength]...)
+	}
+	buf = append(buf, '"')
+	buf = append(buf, `,"sequence":`...)
+	buf = strconv.AppendInt(buf, pf.Sequence, 10)
+	// Version: same rendering as jsonVersionVector.MarshalJSON, but
+	// written straight into this buffer.
+	buf = append(buf, `,"version":[`...)
+	for i, c := range pf.Version.Counters {
+		if i > 0 {
+			buf = append(buf, ',')
+		}
+		buf = append(buf, '"')
+		if c.ID != 0 {
+			var id [8]byte
+			binary.BigEndian.PutUint64(id[:], uint64(c.ID))
+			var enc [16]byte
+			base32.StdEncoding.Encode(enc[:], id[:])
+			buf = append(buf, enc[:protocol.ShortIDStringLength]...)
+		}
+		buf = append(buf, ':')
+		buf = strconv.AppendUint(buf, c.Value, 10)
+		buf = append(buf, '"')
+	}
+	buf = append(buf, ']')
+	buf = append(buf, `,"localFlags":`...)
+	buf = strconv.AppendUint(buf, uint64(pf.FileLocalFlags()), 10)
+	buf = append(buf, `,"platform":`...)
+	buf = append(buf, platform...)
+	// []byte fields are base64 (standard encoding, padded) in JSON:
+	// nil renders as null, an empty non-nil slice as "".
+	buf = append(buf, `,"blocksHash":`...)
+	if pf.BlocksHash == nil {
+		buf = append(buf, "null"...)
+	} else {
+		buf = append(buf, '"')
+		buf = base64.StdEncoding.AppendEncode(buf, pf.BlocksHash)
+		buf = append(buf, '"')
+	}
+	buf = append(buf, `,"previousBlocksHash":`...)
+	if pf.PreviousBlocksHash == nil {
+		buf = append(buf, "null"...)
+	} else {
+		buf = append(buf, '"')
+		buf = base64.StdEncoding.AppendEncode(buf, pf.PreviousBlocksHash)
+		buf = append(buf, '"')
+	}
+	buf = append(buf, `,"numBlocks":`...)
+	buf = strconv.AppendInt(buf, int64(len(pf.Blocks)), 10)
+	if pf.HasPermissionBits() {
+		// "%#o": a leading 0, except 0 itself renders as "0".
+		buf = append(buf, `,"permissions":"`...)
+		if perm := pf.FilePermissions(); perm == 0 {
+			buf = append(buf, '0')
+		} else {
+			buf = append(buf, '0')
+			buf = strconv.AppendUint(buf, uint64(perm), 8)
+		}
+		buf = append(buf, '"')
+	}
+	buf = append(buf, '}')
+	return buf, nil
 }
 
 // fileIntfJSON is the JSON shape of a FileInfo in API responses. It holds

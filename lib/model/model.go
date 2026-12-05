@@ -160,6 +160,7 @@ type model struct {
 	// fields protected by mut
 	mut                            sync.RWMutex
 	folderCfgs                     map[string]config.FolderConfiguration                  // folder -> cfg
+	folderFilesystems              map[string]fs.Filesystem                               // folder -> filesystem, cached per folder (same lifetime as folderCfgs)
 	deviceStatRefs                 map[protocol.DeviceID]*stats.DeviceStatisticsReference // deviceID -> statsRef
 	folderIgnores                  map[string]*ignore.Matcher                             // folder -> matcher object
 	folderRunners                  *serviceMap[string, service]                           // folder -> puller or scanner
@@ -237,6 +238,7 @@ func NewModel(cfg config.Wrapper, id protocol.DeviceID, sdb db.DB, protectedFile
 
 		// fields protected by mut
 		folderCfgs:                     make(map[string]config.FolderConfiguration),
+		folderFilesystems:              make(map[string]fs.Filesystem),
 		deviceStatRefs:                 make(map[protocol.DeviceID]*stats.DeviceStatisticsReference),
 		folderIgnores:                  make(map[string]*ignore.Matcher),
 		folderRunners:                  newServiceMap[string, service](evLogger),
@@ -349,6 +351,7 @@ func (m *model) addAndStartFolderLocked(cfg config.FolderConfiguration) {
 // Only needed for testing, use addAndStartFolderLocked instead.
 func (m *model) addAndStartFolderLockedWithIgnores(cfg config.FolderConfiguration, ignores *ignore.Matcher) {
 	m.folderCfgs[cfg.ID] = cfg
+	m.folderFilesystems[cfg.ID] = cfg.Filesystem()
 	m.folderIgnores[cfg.ID] = ignores
 
 	_, ok := m.folderRunners.Get(cfg.ID)
@@ -503,6 +506,7 @@ func (m *model) cleanupFolderLocked(cfg config.FolderConfiguration) {
 	// clear up our config maps
 	m.folderRunners.Remove(cfg.ID)
 	delete(m.folderCfgs, cfg.ID)
+	delete(m.folderFilesystems, cfg.ID)
 	delete(m.folderIgnores, cfg.ID)
 	delete(m.folderVersioners, cfg.ID)
 	delete(m.folderEncryptionPasswordTokens, cfg.ID)
@@ -1982,6 +1986,7 @@ func (m *model) Request(conn protocol.Connection, req *protocol.Request) (out pr
 	m.mut.RLock()
 	folderCfg, ok := m.folderCfgs[req.Folder]
 	folderIgnores := m.folderIgnores[req.Folder]
+	folderFs := m.folderFilesystems[req.Folder]
 	m.mut.RUnlock()
 	if !ok {
 		// The folder might be already unpaused in the config, but not yet
@@ -2008,7 +2013,9 @@ func (m *model) Request(conn protocol.Connection, req *protocol.Request) (out pr
 	}
 
 	if deviceID != protocol.LocalDeviceID {
-		l.Debugf("%v REQ(in): %s: %q / %q o=%d s=%d t=%v", m, deviceID.Short(), req.Folder, req.Name, req.Offset, req.Size, req.FromTemporary)
+		if l.ShouldDebug("model") {
+			l.Debugf("%v REQ(in): %s: %q / %q o=%d s=%d t=%v", m, deviceID.Short(), req.Folder, req.Name, req.Offset, req.Size, req.FromTemporary)
+		}
 	}
 
 	if fs.IsInternal(req.Name) {
@@ -2041,7 +2048,12 @@ func (m *model) Request(conn protocol.Connection, req *protocol.Request) (out pr
 	// Grab the FS after limiting, as it causes I/O and we want to minimize
 	// the race time between the symlink check and the read.
 
-	folderFs := folderCfg.Filesystem()
+	if folderFs == nil {
+		// Folder was set up without going through
+		// addAndStartFolderLocked, e.g. tests mounting folderCfgs
+		// directly.
+		folderFs = folderCfg.Filesystem()
+	}
 
 	if err := osutil.TraversesSymlink(folderFs, filepath.Dir(req.Name)); err != nil {
 		l.Debugf("%v REQ(in) traversal check: %s - %s: %q / %q o=%d s=%d", m, err, deviceID.Short(), req.Folder, req.Name, req.Offset, req.Size)

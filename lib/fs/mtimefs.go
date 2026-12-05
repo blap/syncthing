@@ -7,6 +7,8 @@
 package fs
 
 import (
+	"log/slog"
+	"sync"
 	"time"
 )
 
@@ -24,7 +26,25 @@ type mtimeFS struct {
 	db              database
 	folderID        string
 	caseInsensitive bool
+
+	// mu guards cache and gen. cache holds the mtime mappings already
+	// read from the database (including misses, stored as zero times),
+	// so that load() only queries the database once per name. The
+	// database is the source of truth; save() is the only writer of a
+	// folder's rows in steady state (the leveldb -> sqlite migration
+	// runs once at startup, before any folder is created) and updates
+	// the cache together with the database. gen is bumped by save() so
+	// that a load() that read the database before a save() does not
+	// overwrite the fresh mapping with the stale value it read.
+	mu    sync.Mutex
+	cache map[string][2]time.Time
+	gen   uint64
 }
+
+// maxMtimeCacheEntries bounds the memory used by the mtime cache. When the
+// bound is reached the cache is dropped and rebuilt on demand; the database
+// remains the source of truth, so dropping entries is always safe.
+const maxMtimeCacheEntries = 1 << 16
 
 type MtimeFSOption func(*mtimeFS)
 
@@ -149,14 +169,33 @@ func (f *mtimeFS) save(name string, ondisk, virtual time.Time) {
 		name = UnicodeLowercaseNormalized(name)
 	}
 
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.gen++
+
 	if ondisk.Equal(virtual) {
 		// If the virtual time and the real on disk time are equal we don't
 		// need to store anything.
-		_ = f.db.DeleteMtime(f.folderID, name)
+		if err := f.db.DeleteMtime(f.folderID, name); err != nil {
+			slog.Warn("Failed to delete virtual mtime", slog.String("folder", f.folderID), slog.String("file", name), slog.Any("error", err))
+		}
+		delete(f.cache, name)
 		return
 	}
 
-	_ = f.db.PutMtime(f.folderID, name, ondisk, virtual)
+	if err := f.db.PutMtime(f.folderID, name, ondisk, virtual); err != nil {
+		// Log the error instead of silently losing the virtual mtime:
+		// without the mapping the file is re-hashed on every scan.
+		// Drop the cached entry so the next load() re-reads the
+		// database instead of trusting a mapping that was not stored.
+		slog.Warn("Failed to store virtual mtime", slog.String("folder", f.folderID), slog.String("file", name), slog.Any("error", err))
+		delete(f.cache, name)
+		return
+	}
+	if f.cache == nil {
+		f.cache = make(map[string][2]time.Time)
+	}
+	f.cache[name] = [2]time.Time{ondisk, virtual}
 }
 
 func (f *mtimeFS) load(name string) (ondisk, virtual time.Time) {
@@ -164,7 +203,32 @@ func (f *mtimeFS) load(name string) (ondisk, virtual time.Time) {
 		name = UnicodeLowercaseNormalized(name)
 	}
 
-	return f.db.GetMtime(f.folderID, name)
+	f.mu.Lock()
+	if v, ok := f.cache[name]; ok {
+		f.mu.Unlock()
+		return v[0], v[1]
+	}
+	gen := f.gen
+	f.mu.Unlock()
+
+	ondisk, virtual = f.db.GetMtime(f.folderID, name)
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.gen != gen {
+		// The mapping was updated while we were reading the database;
+		// don't overwrite the fresh value with the stale one we read.
+		return ondisk, virtual
+	}
+	if f.cache == nil {
+		f.cache = make(map[string][2]time.Time)
+	} else if len(f.cache) >= maxMtimeCacheEntries {
+		// Bound memory usage; the database remains the source of
+		// truth, so dropping the cache is always safe.
+		f.cache = make(map[string][2]time.Time)
+	}
+	f.cache[name] = [2]time.Time{ondisk, virtual}
+	return ondisk, virtual
 }
 
 // The mtimeFileInfo is an os.FileInfo that lies about the ModTime().

@@ -145,32 +145,44 @@ func (w *walker) walk(ctx context.Context) chan ScanResult {
 		w.ProgressTickIntervalS = 2
 	}
 
-	// We need to emit progress events, hence we create a routine which buffers
-	// the list of files to be hashed, counts the total number of
-	// bytes to hash, and once no more files need to be hashed (chan gets closed),
-	// start a routine which periodically emits FolderScanProgress events,
+	// We need to emit progress events. Files are forwarded to the
+	// parallel hasher as they arrive from the scan, and the total
+	// number of bytes to hash is accumulated along the way. Once no
+	// more files need to be hashed (chan gets closed), a routine is
+	// started which periodically emits FolderScanProgress events,
 	// until a stop signal is sent by the parallel hasher.
 	// Parallel hasher is stopped by this routine when we close the channel over
 	// which it receives the files we ask it to hash.
 	go func() {
-		var filesToHash []protocol.FileInfo
-		var total int64 = 1
-
-		for file := range toHashChan {
-			filesToHash = append(filesToHash, file)
-			total += file.Size
-		}
-
-		if len(filesToHash) == 0 {
-			close(finishedChan)
-			return
-		}
-
 		realToHashChan := make(chan protocol.FileInfo)
 		done := make(chan struct{})
 		progress := newByteCounter()
 
 		newParallelHasher(ctx, w.Folder, w.Filesystem, w.Hashers, finishedChan, realToHashChan, progress, done)
+
+		var total int64 = 1
+		var count int
+
+	forward:
+		for file := range toHashChan {
+			if l.ShouldDebug("scanner") {
+				l.Debugln(w, "real to hash:", file.Name)
+			}
+			total += file.Size
+			count++
+			select {
+			case realToHashChan <- file:
+			case <-ctx.Done():
+				break forward
+			}
+		}
+
+		if count == 0 {
+			// Nothing to hash. Closing the channel lets the hasher
+			// terminate and close finishedChan.
+			close(realToHashChan)
+			return
+		}
 
 		// A routine which actually emits the FolderScanProgress events
 		// every w.ProgressTicker ticks, until the hasher routines terminate.
@@ -205,17 +217,6 @@ func (w *walker) walk(ctx context.Context) chan ScanResult {
 			}
 		}()
 
-	loop:
-		for _, file := range filesToHash {
-			if l.ShouldDebug("scanner") {
-				l.Debugln(w, "real to hash:", file.Name)
-			}
-			select {
-			case realToHashChan <- file:
-			case <-ctx.Done():
-				break loop
-			}
-		}
 		close(realToHashChan)
 	}()
 

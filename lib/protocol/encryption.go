@@ -8,6 +8,7 @@ package protocol
 
 import (
 	"context"
+	"crypto/cipher"
 	"crypto/sha256"
 	"encoding/base32"
 	"encoding/binary"
@@ -331,15 +332,33 @@ func encryptFileInfo(keyGen *KeyGenerator, fi FileInfo, folderKey *[keySize]byte
 	// The encrypted hash becomes just a "token" for the data -- it doesn't
 	// help verifying it, but it lets the encrypted device do block level
 	// diffs and data reuse properly when it gets a new version of a file.
+	//
+	// A single AES-SIV AEAD is created for all blocks of the file instead
+	// of one per block (as encryptBlockHash does). The cipher keeps mutable
+	// internal state, so the AEAD must not escape this call or be shared
+	// between goroutines; sequential use within this call is safe.
+
+	var aead cipher.AEAD
+	if len(fi.Blocks) > 0 {
+		var err error
+		aead, err = miscreant.NewAEAD(miscreantAlgo, fileKey[:], 0)
+		if err != nil {
+			panic("cipher failure: " + err.Error())
+		}
+	}
 
 	var offset int64
+	var additional [8]byte
 	blocks := make([]BlockInfo, len(fi.Blocks))
 	for i, b := range fi.Blocks {
 		if b.Size < minPaddedSize {
 			b.Size = minPaddedSize
 		}
 		size := b.Size + blockOverhead
-		hash := encryptBlockHash(b.Hash, b.Offset, fileKey)
+		// Same as encryptBlockHash: the offset goes into the encrypted
+		// block hash as additional data.
+		binary.BigEndian.PutUint64(additional[:], uint64(b.Offset))
+		hash := aead.Seal(nil, nil, b.Hash, additional[:])
 		blocks[i] = BlockInfo{
 			Hash:   hash,
 			Offset: offset,

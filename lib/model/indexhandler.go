@@ -369,8 +369,6 @@ func (s *indexHandler) receive(fs []protocol.FileInfo, update bool, op string, p
 
 	defer runner.SchedulePull()
 
-	s.downloads.Update(s.folder, makeForgetUpdate(fs))
-
 	if !update {
 		if err := s.sdb.DropAllFiles(s.folder, deviceID); err != nil {
 			return err
@@ -438,6 +436,13 @@ func (s *indexHandler) receive(fs []protocol.FileInfo, update bool, op string, p
 	if err := s.sdb.Update(s.folder, deviceID, fs); err != nil {
 		return err
 	}
+
+	// Forget temp progress for files the remote now has in its index.
+	// This must happen after the index is persisted: if the update
+	// above fails, forgetting first would leave the temp availability
+	// stale until the remote re-announces its progress.
+	s.downloads.Update(s.folder, makeForgetUpdate(fs))
+
 	seq, err := s.sdb.GetDeviceSequence(s.folder, deviceID)
 	if err != nil {
 		return err

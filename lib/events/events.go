@@ -336,7 +336,9 @@ func (l *logger) Log(t EventType, data any) {
 
 func (l *logger) sendEvent(e Event) {
 	l.nextGlobalID++
-	dl.Debugln("log", l.nextGlobalID, e.Type, e.Data)
+	if dl.ShouldDebug("events") {
+		dl.Debugln("log", l.nextGlobalID, e.Type, e.Data)
+	}
 
 	e.GlobalID = l.nextGlobalID
 
@@ -370,7 +372,9 @@ func (l *logger) sendEvent(e Event) {
 func (l *logger) Subscribe(mask EventType) Subscription {
 	res := make(chan Subscription)
 	l.funcs <- func(ctx context.Context) {
-		dl.Debugln("subscribe", mask)
+		if dl.ShouldDebug("events") {
+			dl.Debugln("subscribe", mask)
+		}
 
 		s := &subscription{
 			mask:          mask,
@@ -402,7 +406,9 @@ func (l *logger) Subscribe(mask EventType) Subscription {
 }
 
 func (l *logger) unsubscribe(s *subscription) {
-	dl.Debugln("unsubscribe", s.mask)
+	if dl.ShouldDebug("events") {
+		dl.Debugln("unsubscribe", s.mask)
+	}
 	for i, ss := range l.subs {
 		if s == ss {
 			last := len(l.subs) - 1
@@ -429,7 +435,9 @@ func (l *logger) String() string {
 // out of the event channel is closed. Poll should not be called concurrently
 // from multiple goroutines for a single subscription.
 func (s *subscription) Poll(timeout time.Duration) (Event, error) {
-	dl.Debugln("poll", timeout)
+	if dl.ShouldDebug("events") {
+		dl.Debugln("poll", timeout)
+	}
 
 	s.timeout.Reset(timeout)
 

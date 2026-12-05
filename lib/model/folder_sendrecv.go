@@ -1657,7 +1657,24 @@ func (f *sendReceiveFolder) pullBlock(ctx context.Context, state pullBlockState,
 	f.model.mut.RLock()
 	temporary := f.model.blockAvailabilityFromTemporaryRLocked(f.FolderConfiguration, state.file, state.block)
 	f.model.mut.RUnlock()
-	candidates := append(append([]Availability{}, state.fileAvailability...), temporary...)
+	candidates := make([]Availability, 0, len(state.fileAvailability)+len(temporary))
+	candidates = append(candidates, state.fileAvailability...)
+	// A device can appear in both lists: it has the file in its index
+	// and is also downloading it into a temp file. Keep a single entry
+	// per device (the file-level one), so leastBusy cannot pick the
+	// same device twice for one block.
+	for _, avail := range temporary {
+		duplicate := false
+		for _, existing := range candidates {
+			if existing.ID == avail.ID {
+				duplicate = true
+				break
+			}
+		}
+		if !duplicate {
+			candidates = append(candidates, avail)
+		}
+	}
 	// refreshed records whether the snapshot has already been recomputed
 	// once below. A device that connects mid-file (and whose index has
 	// landed) is invisible to the per-file snapshot, so when the
@@ -1689,7 +1706,20 @@ loop:
 				temporary = f.model.blockAvailabilityFromTemporaryRLocked(f.FolderConfiguration, state.file, state.block)
 				f.model.mut.RUnlock()
 				fresh := f.model.fileAvailability(f.FolderConfiguration, state.file)
-				candidates = append(append([]Availability{}, fresh...), temporary...)
+				candidates = make([]Availability, 0, len(fresh)+len(temporary))
+				candidates = append(candidates, fresh...)
+				for _, avail := range temporary {
+					duplicate := false
+					for _, existing := range candidates {
+						if existing.ID == avail.ID {
+							duplicate = true
+							break
+						}
+					}
+					if !duplicate {
+						candidates = append(candidates, avail)
+					}
+				}
 				continue
 			}
 			if lastError != nil {

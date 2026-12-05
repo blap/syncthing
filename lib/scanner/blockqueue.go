@@ -42,8 +42,6 @@ func HashFile(ctx context.Context, folderID string, fs fs.Filesystem, path strin
 		return nil, err
 	}
 
-	metricHashedBytes.WithLabelValues(folderID).Add(float64(size))
-
 	// Recheck the size and modtime again. If they differ, the file changed
 	// while we were reading it and our hash results are invalid.
 
@@ -55,6 +53,10 @@ func HashFile(ctx context.Context, folderID string, fs fs.Filesystem, path strin
 	if size != fi.Size() || !modTime.Equal(fi.ModTime()) {
 		return nil, errors.New("file changed during hashing")
 	}
+
+	// Only count the bytes once the hash is known to be valid, so a
+	// discarded hash does not inflate the metric.
+	metricHashedBytes.WithLabelValues(folderID).Add(float64(size))
 
 	return blocks, nil
 }

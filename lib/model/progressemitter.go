@@ -126,7 +126,9 @@ func (t *ProgressEmitter) sendDownloadProgressEventLocked() {
 		}
 	}
 	t.evLogger.Log(events.DownloadProgress, output)
-	l.Debugf("progress emitter: emitting %#v", output)
+	if l.ShouldDebug("model") {
+		l.Debugf("progress emitter: emitting %#v", output)
+	}
 }
 
 func (t *ProgressEmitter) computeProgressUpdates() []progressUpdate {

@@ -126,8 +126,8 @@ func (s *folderDB) Update(device protocol.DeviceID, fs []protocol.FileInfo, opti
 
 	//nolint:sqlclosecheck
 	insertFileStmt, err := txp.Preparex(`
-		INSERT OR REPLACE INTO files (device_idx, remote_sequence, type, modified, size, deleted, local_flags, blocklist_hash, name_idx, version_idx)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT OR REPLACE INTO files (device_idx, remote_sequence, type, modified, size, deleted, local_flags, blocklist_hash, name_idx, version_idx, num_blocks)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		RETURNING sequence
 	`)
 	if err != nil {
@@ -188,7 +188,12 @@ func (s *folderDB) Update(device protocol.DeviceID, fs []protocol.FileInfo, opti
 		}
 
 		var localSeq int64
-		if err := insertFileStmt.Get(&localSeq, deviceIdx, remoteSeq, f.Type, f.ModTime().UnixNano(), f.Size, f.IsDeleted(), f.LocalFlags, blockshash, nameIdx, versionIdx); err != nil {
+		// num_blocks is len(f.Blocks) for local and remote files alike:
+		// the FileInfo is complete here, so this is also correct for
+		// remote-origin files, whose blocks never enter the blocks
+		// table. f.Blocks is still intact at this point; it is cleared
+		// below, after the blocklist has been marshalled.
+		if err := insertFileStmt.Get(&localSeq, deviceIdx, remoteSeq, f.Type, f.ModTime().UnixNano(), f.Size, f.IsDeleted(), f.LocalFlags, blockshash, nameIdx, versionIdx, len(f.Blocks)); err != nil {
 			return wrap(err, "insert file")
 		}
 
@@ -480,18 +485,34 @@ const insertBlocksBatchRows = 100
 // INSERT statement. startIdx is the global index of blocks[0] within the
 // block list, used for the idx column.
 func insertBlocksBatch(tx *txPreparedStmts, blocklistHash []byte, blocks []protocol.BlockInfo, startIdx int) error {
-	var sb strings.Builder
-	sb.WriteString("INSERT OR IGNORE INTO blocks (hash, blocklist_hash, idx, offset, size) VALUES ")
-	args := make([]any, 0, len(blocks)*5)
-	for i, b := range blocks {
-		if i > 0 {
-			sb.WriteString(", ")
+	// Reuse the statement text and the argument buffer across batches
+	// with the same row count: every batch otherwise rebuilds the SQL
+	// string and a fresh args slice. The statement itself is cached by
+	// Preparex, keyed by the (now stable) query string.
+	n := len(blocks)
+	sqlStr, ok := tx.insertBlocksSQL[n]
+	if !ok {
+		var sb strings.Builder
+		sb.WriteString("INSERT OR IGNORE INTO blocks (hash, blocklist_hash, idx, offset, size) VALUES ")
+		for i := range n {
+			if i > 0 {
+				sb.WriteString(", ")
+			}
+			sb.WriteString("(?, ?, ?, ?, ?)")
 		}
-		sb.WriteString("(?, ?, ?, ?, ?)")
+		sqlStr = sb.String()
+		if tx.insertBlocksSQL == nil {
+			tx.insertBlocksSQL = make(map[int]string)
+		}
+		tx.insertBlocksSQL[n] = sqlStr
+	}
+	args := tx.insertBlocksArgs[:0]
+	for i, b := range blocks {
 		args = append(args, b.Hash, blocklistHash, startIdx+i, b.Offset, b.Size)
 	}
+	tx.insertBlocksArgs = args
 	//nolint:sqlclosecheck
-	stmt, err := tx.Preparex(sb.String())
+	stmt, err := tx.Preparex(sqlStr)
 	if err != nil {
 		return wrap(err, "prepare insert blocks")
 	}

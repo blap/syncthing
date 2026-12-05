@@ -204,16 +204,21 @@ func (s *service) getListener(guiCfg config.GUIConfiguration) (net.Listener, err
 
 func sendJSON(w http.ResponseWriter, jsonObject any) {
 	w.Header().Set("Content-Type", "application/json")
-	// Marshalling might fail, in which case we should return a 500 with the
-	// actual error.
-	bs, err := json.Marshal(jsonObject)
-	if err != nil {
-		// This Marshal() can't fail though.
-		bs, _ = json.Marshal(map[string]string{"error": err.Error()})
-		http.Error(w, string(bs), http.StatusInternalServerError)
-		return
+	// Encoding might fail, in which case we should return a 500 with the
+	// actual error. Encode marshals into an internal buffer before writing
+	// anything, so a marshal failure leaves nothing sent yet and the 500
+	// can still go out. A write failure means the client is gone already,
+	// so there is nothing left to do.
+	if err := json.NewEncoder(w).Encode(jsonObject); err != nil {
+		// This Encode() can't fail though.
+		var marshalerErr *json.MarshalerError
+		var unsupportedTypeErr *json.UnsupportedTypeError
+		var unsupportedValueErr *json.UnsupportedValueError
+		if errors.As(err, &marshalerErr) || errors.As(err, &unsupportedTypeErr) || errors.As(err, &unsupportedValueErr) {
+			bs, _ := json.Marshal(map[string]string{"error": err.Error()})
+			http.Error(w, string(bs), http.StatusInternalServerError)
+		}
 	}
-	fmt.Fprintf(w, "%s\n", bs)
 }
 
 func (s *service) Serve(ctx context.Context) error {

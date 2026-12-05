@@ -33,6 +33,7 @@ CREATE TABLE IF NOT EXISTS files (
     deleted INTEGER NOT NULL, -- boolean
     local_flags INTEGER NOT NULL,
     blocklist_hash BLOB, -- null when there are no blocks
+    num_blocks INTEGER NOT NULL DEFAULT 0, -- number of blocks, 0 when there are none
     FOREIGN KEY(device_idx) REFERENCES devices(idx) ON DELETE CASCADE,
     FOREIGN KEY(name_idx) REFERENCES file_names(idx),
     FOREIGN KEY(version_idx) REFERENCES file_versions(idx)
@@ -65,6 +66,10 @@ CREATE UNIQUE INDEX IF NOT EXISTS files_device_name ON files (device_idx, name_i
 ;
 -- We want to be able to look up & iterate files based on blocks hash
 CREATE INDEX IF NOT EXISTS files_blocklist_hash_only ON files (blocklist_hash, device_idx) WHERE blocklist_hash IS NOT NULL
+;
+-- We want to be able to look up local files by sequence, for delta index
+-- / cluster config, without scanning all local files and sorting.
+CREATE INDEX IF NOT EXISTS files_device_sequence ON files (device_idx, sequence)
 ;
 -- We need to look by name_idx or version_idx for garbage collection.
 -- This will fail pre-migration for v4 schemas, which is fine.

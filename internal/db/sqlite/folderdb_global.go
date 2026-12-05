@@ -137,12 +137,15 @@ func (s *folderDB) AllNeededGlobalFiles(device protocol.DeviceID, order config.P
 }
 
 func (s *folderDB) neededGlobalFilesLocal(selectOpts string, limit, offset int) (iter.Seq[protocol.FileInfo], func() error) {
-	// Select all the non-ignored files with the need bit set.
+	// Select all the non-ignored files with the need bit set. file_names
+	// leads the join, pinned with CROSS JOIN: starting from files scans
+	// every global row and sorts by name, while starting from the names
+	// walks them in order and probes the file per name.
 	it, errFn := iterStructs[indirectFI](s.stmt(`
-		SELECT fi.fiprotobuf, bl.blprotobuf, n.name, g.size, g.modified FROM fileinfos fi
-		INNER JOIN files g on fi.sequence = g.sequence
+		SELECT fi.fiprotobuf, bl.blprotobuf, n.name, g.size, g.modified FROM file_names n
+		CROSS JOIN files g ON g.name_idx = n.idx
+		INNER JOIN fileinfos fi ON fi.sequence = g.sequence
 		LEFT JOIN blocklists bl ON bl.blocklist_hash = g.blocklist_hash
-		INNER JOIN file_names n ON g.name_idx = n.idx
 		WHERE g.local_flags & {{.FlagLocalIgnored}} = 0 AND g.local_flags & {{.FlagLocalNeeded}} != 0
 	`+selectOpts).Queryx(limit, offset))
 	return itererr.Map(it, errFn, indirectFI.FileInfo)
@@ -158,10 +161,9 @@ func (s *folderDB) neededGlobalFilesRemote(device protocol.DeviceID, selectOpts 
 	//   non-deleted and valid remote file (of any version)
 
 	it, errFn := iterStructs[indirectFI](s.stmt(`
-		SELECT fi.fiprotobuf, bl.blprotobuf, n.name, g.size, g.modified FROM fileinfos fi
-		INNER JOIN files g on fi.sequence = g.sequence
-		LEFT JOIN blocklists bl ON bl.blocklist_hash = g.blocklist_hash
-		INNER JOIN file_names n ON g.name_idx = n.idx
+		SELECT fi.fiprotobuf, g.num_blocks, n.name, g.size, g.modified FROM file_names n
+		CROSS JOIN files g ON g.name_idx = n.idx
+		INNER JOIN fileinfos fi ON fi.sequence = g.sequence
 		WHERE g.local_flags & {{.FlagLocalGlobal}} != 0 AND NOT g.deleted AND g.local_flags & {{.LocalInvalidFlags}} = 0 AND NOT EXISTS (
 			SELECT 1 FROM FILES f
 			INNER JOIN devices d ON d.idx = f.device_idx
@@ -170,10 +172,9 @@ func (s *folderDB) neededGlobalFilesRemote(device protocol.DeviceID, selectOpts 
 
 		UNION ALL
 
-		SELECT fi.fiprotobuf, bl.blprotobuf, n.name, g.size, g.modified FROM fileinfos fi
-		INNER JOIN files g on fi.sequence = g.sequence
-		LEFT JOIN blocklists bl ON bl.blocklist_hash = g.blocklist_hash
-		INNER JOIN file_names n ON g.name_idx = n.idx
+		SELECT fi.fiprotobuf, g.num_blocks, n.name, g.size, g.modified FROM file_names n
+		CROSS JOIN files g ON g.name_idx = n.idx
+		INNER JOIN fileinfos fi ON fi.sequence = g.sequence
 		WHERE g.local_flags & {{.FlagLocalGlobal}} != 0 AND g.deleted AND g.local_flags & {{.LocalInvalidFlags}} = 0 AND EXISTS (
 			SELECT 1 FROM FILES f
 			INNER JOIN devices d ON d.idx = f.device_idx

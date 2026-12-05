@@ -7,7 +7,9 @@
 package sqlite
 
 import (
+	"context"
 	"fmt"
+	"log/slog"
 	"time"
 
 	"github.com/syncthing/syncthing/lib/protocol"
@@ -55,6 +57,64 @@ func openFolderDB(folder, path string, deleteRetention time.Duration) (*folderDB
 	// numbers, and will never change
 	fdb.localDeviceIdx, _ = fdb.deviceIdxLocked(protocol.LocalDeviceID)
 	fdb.tplInput["LocalDeviceIdx"] = fdb.localDeviceIdx
+
+	// Backfill num_blocks for rows written before the v7 migration added
+	// the column. The migration leaves the column NULL on pre-existing
+	// rows; the count only exists in the blocklist blob for remote-origin
+	// files (their blocks never enter the blocks table), so it has to be
+	// decoded from the blob here, with the same SkipBlocks counting the
+	// remote-need iteration uses. Rows that already have a count are
+	// untouched, which makes this idempotent: if the process dies
+	// mid-backfill, the next open resumes where it left off. A corrupt
+	// blob fails the open rather than silently reporting a wrong count.
+	var backfillSeqs []int64
+	var backfillCounts []int
+	rows, err := fdb.sql.Queryx(`
+		SELECT f.sequence, fi.fiprotobuf, bl.blprotobuf FROM files f
+		LEFT JOIN fileinfos fi ON fi.sequence = f.sequence
+		LEFT JOIN blocklists bl ON bl.blocklist_hash = f.blocklist_hash
+		WHERE f.num_blocks IS NULL
+	`)
+	if err != nil {
+		return nil, wrap(err, "backfill num_blocks")
+	}
+	for rows.Next() {
+		var seq int64
+		var ind indirectFI
+		if err := rows.Scan(&seq, &ind.FiProtobuf, &ind.BlProtobuf); err != nil {
+			rows.Close()
+			return nil, wrap(err, "backfill num_blocks")
+		}
+		ind.SkipBlocks = true
+		fi, err := ind.FileInfo()
+		if err != nil {
+			rows.Close()
+			return nil, wrap(err, "backfill num_blocks")
+		}
+		backfillSeqs = append(backfillSeqs, seq)
+		backfillCounts = append(backfillCounts, len(fi.Blocks))
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, wrap(err, "backfill num_blocks")
+	}
+	rows.Close()
+	if len(backfillSeqs) > 0 {
+		slog.Info("Backfilling num_blocks for pre-migration files", slog.String("db", fdb.baseName), slog.Int("files", len(backfillSeqs)))
+		tx, err := fdb.sql.BeginTxx(context.Background(), nil)
+		if err != nil {
+			return nil, wrap(err, "backfill num_blocks")
+		}
+		defer tx.Rollback() //nolint:errcheck
+		for i, seq := range backfillSeqs {
+			if _, err := tx.Exec(`UPDATE files SET num_blocks = ? WHERE sequence = ?`, backfillCounts[i], seq); err != nil {
+				return nil, wrap(err, "backfill num_blocks")
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			return nil, wrap(err, "backfill num_blocks")
+		}
+	}
 
 	return fdb, nil
 }

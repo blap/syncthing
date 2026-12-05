@@ -24,19 +24,20 @@ import (
 // updated along the way.
 type sharedPullerState struct {
 	// Immutable, does not require locking
-	file          protocol.FileInfo // The new file (desired end state)
-	fs            fs.Filesystem
-	folder        string
-	tempName      string
-	realName      string
-	reused        int // Number of blocks reused from temporary file
-	ignorePerms   bool
-	hasCurFile    bool              // Whether curFile is set
-	curFile       protocol.FileInfo // The file as it exists now in our database
-	curFileBlocks map[string]int    // block hash to index in curFile
-	sparse        bool
-	created       time.Time
-	fsync         bool
+	file             protocol.FileInfo // The new file (desired end state)
+	fs               fs.Filesystem
+	folder           string
+	tempName         string
+	realName         string
+	reused           int // Number of blocks reused from temporary file
+	ignorePerms      bool
+	hasCurFile       bool              // Whether curFile is set
+	curFile          protocol.FileInfo // The file as it exists now in our database
+	curFileBlocks    map[string]int    // block hash to index in curFile
+	fileAvailability []Availability    // Devices holding the file, computed once per file in copierRoutine
+	sparse           bool
+	created          time.Time
+	fsync            bool
 
 	// Mutable, must be locked for access
 	err              error           // The first error we hit
@@ -265,7 +266,9 @@ func (s *sharedPullerState) copyDone(block protocol.BlockInfo) {
 	s.updated = time.Now()
 	s.available = append(s.available, int(block.Offset/int64(s.file.BlockSize())))
 	s.availableUpdated = time.Now()
-	l.Debugln("sharedPullerState", s.folder, s.file.Name, "copyNeeded ->", s.copyNeeded)
+	if l.ShouldDebug("model") {
+		l.Debugln("sharedPullerState", s.folder, s.file.Name, "copyNeeded ->", s.copyNeeded)
+	}
 	s.mut.Unlock()
 }
 
@@ -297,7 +300,9 @@ func (s *sharedPullerState) pullStarted() {
 	s.pullTotal++
 	s.pullNeeded++
 	s.updated = time.Now()
-	l.Debugln("sharedPullerState", s.folder, s.file.Name, "pullNeeded start ->", s.pullNeeded)
+	if l.ShouldDebug("model") {
+		l.Debugln("sharedPullerState", s.folder, s.file.Name, "pullNeeded start ->", s.pullNeeded)
+	}
 	s.mut.Unlock()
 }
 
@@ -307,7 +312,9 @@ func (s *sharedPullerState) pullDone(block protocol.BlockInfo) {
 	s.updated = time.Now()
 	s.available = append(s.available, int(block.Offset/int64(s.file.BlockSize())))
 	s.availableUpdated = time.Now()
-	l.Debugln("sharedPullerState", s.folder, s.file.Name, "pullNeeded done ->", s.pullNeeded)
+	if l.ShouldDebug("model") {
+		l.Debugln("sharedPullerState", s.folder, s.file.Name, "pullNeeded done ->", s.pullNeeded)
+	}
 	s.mut.Unlock()
 	metricFolderProcessedBytesTotal.WithLabelValues(s.folder, metricSourceNetwork).Add(float64(block.Size))
 }

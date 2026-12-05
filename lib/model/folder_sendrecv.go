@@ -1233,23 +1233,19 @@ func (f *sendReceiveFolder) reuseBlocks(ctx context.Context, blocks []protocol.B
 		return blocks, reused
 	}
 
-	// Check for any reusable blocks in the temp file
-	tempCopyBlocks, _ := blockDiff(tempBlocks, file.Blocks)
-
-	// block.String() returns a string unique to the block
-	existingBlocks := make(map[string]struct{}, len(tempCopyBlocks))
-	for _, block := range tempCopyBlocks {
-		existingBlocks[block.String()] = struct{}{}
-	}
-
-	// Since the blocks are already there, we don't need to get them.
+	// Check for any reusable blocks in the temp file. A block is
+	// reusable only if the temp file holds the same content at the
+	// same offset, so compare position by position. (Keying the
+	// reusable set by hash alone would wrongly reuse a block whose
+	// hash also occurs at a different offset, when the file has
+	// repeated block content, leaving stale bytes in the finished
+	// file.)
 	blocks = blocks[:0]
 	for i, block := range file.Blocks {
-		_, ok := existingBlocks[block.String()]
-		if !ok {
-			blocks = append(blocks, block)
-		} else {
+		if i < len(tempBlocks) && bytes.Equal(tempBlocks[i].Hash, block.Hash) {
 			reused = append(reused, i)
+		} else {
+			blocks = append(blocks, block)
 		}
 	}
 
@@ -1393,6 +1389,11 @@ func (f *sendReceiveFolder) copierRoutine(ctx context.Context, in <-chan copyBlo
 		}
 
 		f.setState(FolderSyncing) // Does nothing if already FolderSyncing
+
+		// Compute the file-level availability once per file; pullBlock
+		// reuses it for every block instead of querying the database
+		// again, only the temporary availability varies per block.
+		state.fileAvailability = f.model.fileAvailability(f.FolderConfiguration, state.file)
 
 	blocks:
 		for _, block := range state.blocks {
@@ -1648,7 +1649,15 @@ func (f *sendReceiveFolder) pullBlock(ctx context.Context, state pullBlockState,
 	}
 
 	var lastError error
-	candidates := f.model.blockAvailability(f.FolderConfiguration, state.file, state.block)
+	// The file-level availability was computed once per file in
+	// copierRoutine; only the temporary availability varies per block,
+	// so query just that part here. The temporary lookup reads
+	// model state, hence the explicit read lock. Copy the cached
+	// slice first: the retry loop below mutates the candidate list.
+	f.model.mut.RLock()
+	temporary := f.model.blockAvailabilityFromTemporaryRLocked(f.FolderConfiguration, state.file, state.block)
+	f.model.mut.RUnlock()
+	candidates := append(append([]Availability{}, state.fileAvailability...), temporary...)
 loop:
 	for {
 		select {

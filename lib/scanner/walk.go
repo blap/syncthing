@@ -207,7 +207,9 @@ func (w *walker) walk(ctx context.Context) chan ScanResult {
 
 	loop:
 		for _, file := range filesToHash {
-			l.Debugln(w, "real to hash:", file.Name)
+			if l.ShouldDebug("scanner") {
+				l.Debugln(w, "real to hash:", file.Name)
+			}
 			select {
 			case realToHashChan <- file:
 			case <-ctx.Done():
@@ -331,7 +333,9 @@ func (w *walker) walkAndHashFiles(ctx context.Context, toHashChan chan<- protoco
 		path = normalizePath(path)
 
 		if m := w.Matcher.Match(path); m.IsIgnored() {
-			l.Debugln(w, "ignored (patterns):", path)
+			if l.ShouldDebug("scanner") {
+				l.Debugln(w, "ignored (patterns):", path)
+			}
 			// Only descend if matcher says so and the current file is not a symlink.
 			if err != nil || m.CanSkipDir() || info.IsSymlink() {
 				return skip

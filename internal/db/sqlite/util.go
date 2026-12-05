@@ -90,6 +90,7 @@ type indirectFI struct {
 	Name       string // not used, must be present as dest for Need iterator
 	FiProtobuf []byte
 	BlProtobuf []byte
+	NumBlocks  int   `db:"num_blocks"` // block count from the files table; used when BlProtobuf is not selected
 	Size       int64 // not used
 	Modified   int64 // not used
 	// SkipBlocks makes FileInfo return a truncated FileInfo whose Blocks
@@ -107,6 +108,18 @@ func (i indirectFI) FileInfo() (protocol.FileInfo, error) {
 	// Undo earlier behaviour of setting a synthetic size on dirs.
 	if fi.Type != protocol.FileInfoTypeFile && fi.Size > 0 {
 		fi.Size = 0
+	}
+	if i.SkipBlocks && len(i.BlProtobuf) == 0 {
+		// No blocklist bytes were selected (remote need after the
+		// num_blocks column): the block count comes from the column.
+		// A NULL num_blocks fails the scan into NumBlocks, so a row
+		// that was never backfilled errors out instead of silently
+		// reporting zero blocks.
+		f := protocol.FileInfoFromDBTruncated(&fi)
+		if i.NumBlocks > 0 {
+			f.Blocks = make([]protocol.BlockInfo, i.NumBlocks)
+		}
+		return f, nil
 	}
 	if i.SkipBlocks {
 		// Count the block entries in the marshalled BlockList without

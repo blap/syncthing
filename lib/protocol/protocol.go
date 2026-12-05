@@ -449,7 +449,9 @@ func (c *rawConnection) dispatcherLoop() (err error) {
 		if err != nil {
 			return fmt.Errorf("protocol error: %w", err)
 		}
-		l.Debugf("handle %v message", msgContext)
+		if l.ShouldDebug("protocol") {
+			l.Debugf("handle %v message", msgContext)
+		}
 
 		switch msg := msg.(type) {
 		case *bep.ClusterConfig:
@@ -537,7 +539,12 @@ func (c *rawConnection) readMessageAfterHeader(hdr *bep.Header, fourByteBuf []by
 	// Then comes the message
 
 	buf := BufferPool.Get(int(msgLen))
-	defer BufferPool.Put(buf)
+	// The deferred Put must see the final value of buf: after successful
+	// decompression buf is the decompressed buffer, and the compressed
+	// buffer is returned explicitly below. Evaluating the argument at
+	// registration (defer BufferPool.Put(buf)) would leak the
+	// decompressed buffer on every compressed message.
+	defer func() { BufferPool.Put(buf) }()
 
 	if _, err := io.ReadFull(c.cr, buf); err != nil {
 		return nil, fmt.Errorf("reading message: %w", err)
@@ -554,6 +561,10 @@ func (c *rawConnection) readMessageAfterHeader(hdr *bep.Header, fourByteBuf []by
 		if err != nil {
 			return nil, fmt.Errorf("decompressing message: %w", err)
 		}
+		// lz4Decompress already returns its own buffer to the pool on
+		// error, so this Put only runs on success. The deferred
+		// closure above then returns the decompressed buffer.
+		BufferPool.Put(buf)
 		buf = decomp
 
 	default:
@@ -642,12 +653,16 @@ func (c *rawConnection) readHeader(fourByteBuf []byte) (*bep.Header, error) {
 }
 
 func (c *rawConnection) handleIndex(im *Index) error {
-	l.Debugf("Index(%v, %v, %d file)", c.deviceID, im.Folder, len(im.Files))
+	if l.ShouldDebug("protocol") {
+		l.Debugf("Index(%v, %v, %d file)", c.deviceID, im.Folder, len(im.Files))
+	}
 	return c.model.Index(im)
 }
 
 func (c *rawConnection) handleIndexUpdate(im *IndexUpdate) error {
-	l.Debugf("queueing IndexUpdate(%v, %v, %d files)", c.deviceID, im.Folder, len(im.Files))
+	if l.ShouldDebug("protocol") {
+		l.Debugf("queueing IndexUpdate(%v, %v, %d files)", c.deviceID, im.Folder, len(im.Files))
+	}
 	return c.model.IndexUpdate(im)
 }
 
@@ -832,7 +847,9 @@ func (c *rawConnection) writerLoop() {
 
 func (c *rawConnection) writeMessage(msg proto.Message) error {
 	msgContext, _ := messageContext(msg)
-	l.Debugf("Writing %v", msgContext)
+	if l.ShouldDebug("protocol") {
+		l.Debugf("Writing %v", msgContext)
+	}
 
 	defer func() {
 		metricDeviceSentMessages.WithLabelValues(c.idString).Inc()
@@ -894,7 +911,9 @@ func (c *rawConnection) writeMessage(msg proto.Message) error {
 
 	n, err := c.cw.Write(buf)
 
-	l.Debugf("wrote %d bytes on the wire (2 bytes length, %d bytes header, 4 bytes message length, %d bytes message), err=%v", n, hdrSize, size, err)
+	if l.ShouldDebug("protocol") {
+		l.Debugf("wrote %d bytes on the wire (2 bytes length, %d bytes header, 4 bytes message length, %d bytes message), err=%v", n, hdrSize, size, err)
+	}
 	if err != nil {
 		return fmt.Errorf("writing message: %w", err)
 	}

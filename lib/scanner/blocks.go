@@ -71,7 +71,6 @@ func Blocks(ctx context.Context, r io.Reader, blocksize int, sizehint int64, cou
 	}()
 
 	var offset int64
-	lr := io.LimitReader(r, int64(blocksize)).(*io.LimitedReader)
 	for {
 		select {
 		case <-ctx.Done():
@@ -79,17 +78,37 @@ func Blocks(ctx context.Context, r io.Reader, blocksize int, sizehint int64, cou
 		default:
 		}
 
-		lr.N = int64(blocksize)
-		n, err := io.CopyBuffer(hf, lr, buf)
-		if err != nil {
-			return nil, err
+		// Read one block of up to blocksize bytes, in buf-sized chunks.
+		// io.ReadFull keeps reading through short reads; EOF at a block
+		// boundary yields io.EOF, EOF mid-block yields
+		// io.ErrUnexpectedEOF.
+		n := 0
+		var readErr error
+		for n < blocksize {
+			want := blocksize - n
+			if want > len(buf) {
+				want = len(buf)
+			}
+			m, err := io.ReadFull(r, buf[:want])
+			if m > 0 {
+				if _, werr := hf.Write(buf[:m]); werr != nil {
+					return nil, werr
+				}
+				n += m
+			}
+			if err != nil {
+				readErr = err
+				break
+			}
 		}
-
+		if readErr != nil && readErr != io.EOF && readErr != io.ErrUnexpectedEOF {
+			return nil, readErr
+		}
 		if n == 0 {
 			break
 		}
 
-		counter.Update(n)
+		counter.Update(int64(n))
 
 		// Carve out a hash-sized chunk of "hashes" to store the hash for this
 		// block.
@@ -103,9 +122,15 @@ func Blocks(ctx context.Context, r io.Reader, blocksize int, sizehint int64, cou
 		}
 
 		blocks = append(blocks, b)
-		offset += n
+		offset += int64(n)
 
 		hf.Reset()
+
+		if readErr != nil {
+			// EOF (or ErrUnexpectedEOF) was hit mid-block: this was the
+			// last block.
+			break
+		}
 	}
 
 	if len(blocks) == 0 {

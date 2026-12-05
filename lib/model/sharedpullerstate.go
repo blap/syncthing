@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/syncthing/syncthing/lib/fs"
@@ -39,6 +40,13 @@ type sharedPullerState struct {
 	created          time.Time
 	fsync            bool
 
+	// Cached metric counters, resolved once in newSharedPullerState to
+	// avoid a WithLabelValues map lookup per processed block.
+	metricProcessedLocalOrigin prometheus.Counter
+	metricProcessedLocalOther  prometheus.Counter
+	metricProcessedSkipped     prometheus.Counter
+	metricProcessedNetwork     prometheus.Counter
+
 	// Mutable, must be locked for access
 	err              error           // The first error we hit
 	writer           *lockedWriterAt // Wraps fd to prevent fd closing at the same time as writing
@@ -62,24 +70,28 @@ func newSharedPullerState(file protocol.FileInfo, fs fs.Filesystem, folderID, te
 	}
 
 	return &sharedPullerState{
-		file:             file,
-		fs:               fs,
-		folder:           folderID,
-		tempName:         tempName,
-		realName:         file.Name,
-		copyTotal:        len(blocks),
-		copyNeeded:       len(blocks),
-		reused:           len(reused),
-		updated:          time.Now(),
-		available:        reused,
-		availableUpdated: time.Now(),
-		ignorePerms:      ignorePerms,
-		hasCurFile:       hasCurFile,
-		curFile:          curFile,
-		curFileBlocks:    blocksMap,
-		sparse:           sparse,
-		fsync:            fsync,
-		created:          time.Now(),
+		file:                       file,
+		fs:                         fs,
+		folder:                     folderID,
+		tempName:                   tempName,
+		realName:                   file.Name,
+		copyTotal:                  len(blocks),
+		copyNeeded:                 len(blocks),
+		reused:                     len(reused),
+		updated:                    time.Now(),
+		available:                  reused,
+		availableUpdated:           time.Now(),
+		ignorePerms:                ignorePerms,
+		hasCurFile:                 hasCurFile,
+		curFile:                    curFile,
+		curFileBlocks:              blocksMap,
+		sparse:                     sparse,
+		fsync:                      fsync,
+		created:                    time.Now(),
+		metricProcessedLocalOrigin: metricFolderProcessedBytesTotal.WithLabelValues(folderID, metricSourceLocalOrigin),
+		metricProcessedLocalOther:  metricFolderProcessedBytesTotal.WithLabelValues(folderID, metricSourceLocalOther),
+		metricProcessedSkipped:     metricFolderProcessedBytesTotal.WithLabelValues(folderID, metricSourceSkipped),
+		metricProcessedNetwork:     metricFolderProcessedBytesTotal.WithLabelValues(folderID, metricSourceNetwork),
 	}
 }
 
@@ -277,11 +289,19 @@ func (s *sharedPullerState) copiedFromOrigin(bytes int) {
 	s.copyOrigin++
 	s.updated = time.Now()
 	s.mut.Unlock()
-	metricFolderProcessedBytesTotal.WithLabelValues(s.folder, metricSourceLocalOrigin).Add(float64(bytes))
+	if s.metricProcessedLocalOrigin != nil {
+		s.metricProcessedLocalOrigin.Add(float64(bytes))
+	} else {
+		metricFolderProcessedBytesTotal.WithLabelValues(s.folder, metricSourceLocalOrigin).Add(float64(bytes))
+	}
 }
 
 func (s *sharedPullerState) copiedFromElsewhere(bytes int) {
-	metricFolderProcessedBytesTotal.WithLabelValues(s.folder, metricSourceLocalOther).Add(float64(bytes))
+	if s.metricProcessedLocalOther != nil {
+		s.metricProcessedLocalOther.Add(float64(bytes))
+	} else {
+		metricFolderProcessedBytesTotal.WithLabelValues(s.folder, metricSourceLocalOther).Add(float64(bytes))
+	}
 }
 
 func (s *sharedPullerState) skippedSparseBlock(bytes int) {
@@ -290,7 +310,11 @@ func (s *sharedPullerState) skippedSparseBlock(bytes int) {
 	s.copyOrigin++
 	s.updated = time.Now()
 	s.mut.Unlock()
-	metricFolderProcessedBytesTotal.WithLabelValues(s.folder, metricSourceSkipped).Add(float64(bytes))
+	if s.metricProcessedSkipped != nil {
+		s.metricProcessedSkipped.Add(float64(bytes))
+	} else {
+		metricFolderProcessedBytesTotal.WithLabelValues(s.folder, metricSourceSkipped).Add(float64(bytes))
+	}
 }
 
 func (s *sharedPullerState) pullStarted() {
@@ -316,7 +340,11 @@ func (s *sharedPullerState) pullDone(block protocol.BlockInfo) {
 		l.Debugln("sharedPullerState", s.folder, s.file.Name, "pullNeeded done ->", s.pullNeeded)
 	}
 	s.mut.Unlock()
-	metricFolderProcessedBytesTotal.WithLabelValues(s.folder, metricSourceNetwork).Add(float64(block.Size))
+	if s.metricProcessedNetwork != nil {
+		s.metricProcessedNetwork.Add(float64(block.Size))
+	} else {
+		metricFolderProcessedBytesTotal.WithLabelValues(s.folder, metricSourceNetwork).Add(float64(block.Size))
+	}
 }
 
 // finalClose atomically closes and returns closed status of a file. A true

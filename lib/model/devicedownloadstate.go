@@ -7,7 +7,6 @@
 package model
 
 import (
-	"slices"
 	"sync"
 
 	"github.com/syncthing/syncthing/lib/protocol"
@@ -17,10 +16,13 @@ import (
 // a remote device has advertised. blockIndexes represents indexes within
 // FileInfo.Blocks that the remote device already has, and version represents
 // the version of the file that the remote device is downloading.
+// blockIndexSet mirrors blockIndexes as a set, so that Has is O(1) instead
+// of a linear scan; it must be kept in sync with blockIndexes in Update.
 type deviceFolderFileDownloadState struct {
-	blockIndexes []int
-	version      protocol.Vector
-	blockSize    int
+	blockIndexes  []int
+	blockIndexSet map[int]struct{}
+	version       protocol.Vector
+	blockSize     int
 }
 
 // deviceFolderDownloadState holds current download state of all files that
@@ -42,7 +44,8 @@ func (p *deviceFolderDownloadState) Has(file string, version protocol.Vector, in
 		return false
 	}
 
-	return slices.Contains(local.blockIndexes, index)
+	_, ok = local.blockIndexSet[index]
+	return ok
 }
 
 // Update updates internal state of what has been downloaded into the temporary
@@ -59,16 +62,34 @@ func (p *deviceFolderDownloadState) Update(updates []protocol.FileDownloadProgre
 			switch {
 			case !ok:
 				local = deviceFolderFileDownloadState{
-					blockIndexes: update.BlockIndexes,
-					version:      update.Version,
-					blockSize:    update.BlockSize,
+					blockIndexes:  update.BlockIndexes,
+					blockIndexSet: make(map[int]struct{}, len(update.BlockIndexes)),
+					version:       update.Version,
+					blockSize:     update.BlockSize,
+				}
+				for _, index := range update.BlockIndexes {
+					local.blockIndexSet[index] = struct{}{}
 				}
 			case !local.version.Equal(update.Version):
 				local.blockIndexes = append(local.blockIndexes[:0], update.BlockIndexes...)
+				if local.blockIndexSet == nil {
+					local.blockIndexSet = make(map[int]struct{}, len(update.BlockIndexes))
+				} else {
+					clear(local.blockIndexSet)
+				}
+				for _, index := range update.BlockIndexes {
+					local.blockIndexSet[index] = struct{}{}
+				}
 				local.version = update.Version
 				local.blockSize = update.BlockSize
 			default:
 				local.blockIndexes = append(local.blockIndexes, update.BlockIndexes...)
+				if local.blockIndexSet == nil {
+					local.blockIndexSet = make(map[int]struct{}, len(update.BlockIndexes))
+				}
+				for _, index := range update.BlockIndexes {
+					local.blockIndexSet[index] = struct{}{}
+				}
 			}
 			p.files[update.Name] = local
 		}

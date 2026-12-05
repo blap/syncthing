@@ -1012,20 +1012,23 @@ func (m *model) NeedFolderFiles(folder string, page, perpage int) ([]protocol.Fi
 	if runnerOk {
 		progressNames, queuedNames, skipped := runner.Jobs(page, perpage)
 
-		progress = make([]protocol.FileInfo, len(progressNames))
-		queued = make([]protocol.FileInfo, len(queuedNames))
+		progress = make([]protocol.FileInfo, 0, len(progressNames))
+		queued = make([]protocol.FileInfo, 0, len(queuedNames))
 		seen = make(map[string]struct{}, len(progressNames)+len(queuedNames))
 
-		for i, name := range progressNames {
+		for _, name := range progressNames {
 			if f, ok, err := m.sdb.GetGlobalFile(folder, name); err == nil && ok {
-				progress[i] = f
+				progress = append(progress, f)
 				seen[name] = struct{}{}
 			}
+			// Names whose global file is gone (or unreadable) are
+			// skipped: emitting a zero-value FileInfo here would
+			// surface as a ghost {"name":"", ...} entry in /db/need.
 		}
 
-		for i, name := range queuedNames {
+		for _, name := range queuedNames {
 			if f, ok, err := m.sdb.GetGlobalFile(folder, name); err == nil && ok {
-				queued[i] = f
+				queued = append(queued, f)
 				seen[name] = struct{}{}
 			}
 		}

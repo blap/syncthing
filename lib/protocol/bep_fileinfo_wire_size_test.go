@@ -7,6 +7,8 @@
 package protocol
 
 import (
+	"bytes"
+	"encoding/binary"
 	"math/rand"
 	"testing"
 
@@ -114,6 +116,66 @@ func TestFileInfoWireSizeRandom(t *testing.T) {
 	rng := rand.New(rand.NewSource(1))
 	for i := 0; i < 500; i++ {
 		checkWireSize(t, randomFileInfo(rng))
+	}
+
+	// The inline Index size in writeMessage must equal proto.Size
+	// exactly: an undersize would panic in MarshalTo, an oversize would
+	// corrupt the length prefix. Verify through the real send path: the
+	// message length prefix must equal proto.Size and the frame must hold
+	// exactly that many message bytes.
+	for i := 0; i < 100; i++ {
+		idx := &Index{
+			Folder:       []string{"", "default"}[rng.Intn(2)],
+			LastSequence: int64([]int{0, 1, 100, 1 << 40}[rng.Intn(4)]),
+		}
+		for j := 0; j < rng.Intn(5); j++ {
+			idx.Files = append(idx.Files, randomFileInfo(rng))
+		}
+		if i%10 == 0 {
+			big := FileInfo{Name: "big.bin", Size: 500 * (128 << 10), RawBlockSize: 128 << 10}
+			for k := 0; k < 500; k++ {
+				big.Blocks = append(big.Blocks, BlockInfo{Hash: make([]byte, 32), Offset: int64(k) * (128 << 10), Size: 128 << 10})
+			}
+			idx.Files = append(idx.Files, big)
+		}
+		wire := idx.toWire()
+		buf := new(bytes.Buffer)
+		c := &rawConnection{
+			cr:          &countingReader{Reader: buf},
+			cw:          &countingWriter{Writer: buf},
+			compression: CompressionNever,
+		}
+		if err := c.writeMessage(wire); err != nil {
+			t.Fatal(err)
+		}
+		bs := buf.Bytes()
+		hdrSize := int(binary.BigEndian.Uint16(bs))
+		msgLen := int(binary.BigEndian.Uint32(bs[2+hdrSize:]))
+		if want := proto.Size(wire); msgLen != want {
+			t.Fatalf("inline Index size = %d, proto.Size = %d\n%+v", msgLen, want, idx)
+		}
+		if got := len(bs); got != 2+hdrSize+4+msgLen {
+			t.Fatalf("frame length = %d, want %d (2 + %d header + 4 + %d message)", got, 2+hdrSize+4+msgLen, hdrSize, msgLen)
+		}
+		// Round-trip when the receive-side inline validation accepts
+		// the index (block hashes must be 32 or 48 bytes).
+		roundTrip := true
+		for _, f := range idx.Files {
+			for _, b := range f.Blocks {
+				if l := len(b.Hash); l != 32 && l != 48 {
+					roundTrip = false
+				}
+			}
+		}
+		if roundTrip {
+			got, err := c.readMessage(make([]byte, 4))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !proto.Equal(got, wire) {
+				t.Fatalf("round-tripped index differs:\n got %+v\nwant %+v", got, wire)
+			}
+		}
 	}
 }
 

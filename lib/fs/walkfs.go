@@ -82,7 +82,9 @@ func NewWalkFilesystem(next Filesystem) Filesystem {
 
 // walk recursively descends path, calling walkFn.
 func (f *walkFilesystem) walk(path string, info FileInfo, walkFn WalkFunc, ancestors *ancestorDirList) error {
-	l.Debugf("walk: path=%s", path)
+	if l.ShouldDebug("walkfs") {
+		l.Debugf("walk: path=%s", path)
+	}
 	path, err := Canonicalize(path)
 	if err != nil {
 		return err

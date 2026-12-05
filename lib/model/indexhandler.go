@@ -565,7 +565,9 @@ func (r *indexHandlerRegistry) AddIndexInfo(folder string, startInfo *clusterCon
 		r.startInfos[folder] = startInfo
 		return
 	}
-	_ = r.startLocked(folderState.cfg, folderState.runner, startInfo) // XXX error handling...
+	if err := r.startLocked(folderState.cfg, folderState.runner, startInfo); err != nil {
+		slog.Warn("Failed to start index handler", r.conn.DeviceID().LogAttr(), slog.String("folder", folder), slog.Any("error", err))
+	}
 }
 
 // Remove stops a running index handler or removes one pending to be started.
@@ -648,9 +650,12 @@ func (r *indexHandlerRegistry) folderRunningLocked(folder config.FolderConfigura
 			r.indexHandlers.RemoveAndWait(folder.ID, 0)
 			l.Debugf("Removed index handler for device %v and folder %v in resume", r.conn.DeviceID().Short(), folder.ID)
 		}
-		_ = r.startLocked(folder, runner, info) // XXX error handling...
+		if err := r.startLocked(folder, runner, info); err != nil {
+			slog.Warn("Failed to start index handler", r.conn.DeviceID().LogAttr(), folder.LogAttr(), slog.Any("error", err))
+		} else {
+			l.Debugf("Started index handler for device %v and folder %v in resume", r.conn.DeviceID().Short(), folder.ID)
+		}
 		delete(r.startInfos, folder.ID)
-		l.Debugf("Started index handler for device %v and folder %v in resume", r.conn.DeviceID().Short(), folder.ID)
 	} else if isOk {
 		l.Debugf("Resuming index handler for device %v and folder %v", r.conn.DeviceID().Short(), folder)
 		is.resume(runner)

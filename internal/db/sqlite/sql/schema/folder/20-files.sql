@@ -71,6 +71,15 @@ CREATE INDEX IF NOT EXISTS files_blocklist_hash_only ON files (blocklist_hash, d
 -- / cluster config, without scanning all local files and sorting.
 CREATE INDEX IF NOT EXISTS files_device_sequence ON files (device_idx, sequence)
 ;
+-- We want to be able to iterate the files we need, ordered by size or
+-- modification time, without scanning all files and sorting. Partial:
+-- only rows with the need bit set and not ignored can be needed.
+CREATE INDEX IF NOT EXISTS idx_files_need_size ON files (size)
+    WHERE local_flags & 32 != 0 AND local_flags & 2 = 0
+;
+CREATE INDEX IF NOT EXISTS idx_files_need_modified ON files (modified)
+    WHERE local_flags & 32 != 0 AND local_flags & 2 = 0
+;
 -- We need to look by name_idx or version_idx for garbage collection.
 -- This will fail pre-migration for v4 schemas, which is fine.
 -- syncthing:ignore-failure

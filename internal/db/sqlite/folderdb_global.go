@@ -10,6 +10,7 @@ import (
 	"database/sql"
 	"errors"
 	"iter"
+	"strings"
 
 	"github.com/syncthing/syncthing/internal/db"
 	"github.com/syncthing/syncthing/internal/itererr"
@@ -141,9 +142,23 @@ func (s *folderDB) neededGlobalFilesLocal(selectOpts string, limit, offset int) 
 	// leads the join, pinned with CROSS JOIN: starting from files scans
 	// every global row and sorts by name, while starting from the names
 	// walks them in order and probes the file per name.
+	//
+	// For the size/modified orders the join must be a plain JOIN instead:
+	// only then is the planner free to drive the query from the partial
+	// idx_files_need_size / idx_files_need_modified indexes in ORDER BY
+	// order, with no temp B-tree sort. With CROSS JOIN the planner is
+	// forced to scan the names first and the indexes are never used.
+	// Alphabetic and random keep the CROSS JOIN: without sqlite_stat1
+	// the planner picks a worse plan for ORDER BY n.name (a scan via
+	// idx_files_need_modified plus a sort) instead of walking the names
+	// in order.
+	join := "CROSS JOIN"
+	if strings.Contains(selectOpts, "g.size") || strings.Contains(selectOpts, "g.modified") {
+		join = "JOIN"
+	}
 	it, errFn := iterStructs[indirectFI](s.stmt(`
 		SELECT fi.fiprotobuf, bl.blprotobuf, n.name, g.size, g.modified FROM file_names n
-		CROSS JOIN files g ON g.name_idx = n.idx
+		`+join+` files g ON g.name_idx = n.idx
 		INNER JOIN fileinfos fi ON fi.sequence = g.sequence
 		LEFT JOIN blocklists bl ON bl.blocklist_hash = g.blocklist_hash
 		WHERE g.local_flags & {{.FlagLocalIgnored}} = 0 AND g.local_flags & {{.FlagLocalNeeded}} != 0

@@ -12,6 +12,8 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base32"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -62,10 +64,23 @@ import (
 
 const (
 	// Default mask excludes these very noisy event types to avoid filling the pipe.
-	// FIXME: ItemStarted and ItemFinished should be excluded for the same reason.
-	DefaultEventMask      = events.AllEvents &^ events.LocalChangeDetected &^ events.RemoteChangeDetected
-	DiskEventMask         = events.LocalChangeDetected | events.RemoteChangeDetected
-	EventSubBufferSize    = 1000
+	// ItemStarted/ItemFinished fire once per synced file, so a large sync
+	// would fill the 1000-entry event ring with per-file noise and push out
+	// rarer events before the GUI polls. Clients that need per-file
+	// progress can still request them explicitly via ?events=.
+	DefaultEventMask   = events.AllEvents &^ events.LocalChangeDetected &^ events.RemoteChangeDetected &^ events.ItemStarted &^ events.ItemFinished
+	DiskEventMask      = events.LocalChangeDetected | events.RemoteChangeDetected
+	EventSubBufferSize = 1000
+	// eventSubIdleTimeout bounds how long an ad-hoc event subscription
+	// (one per distinct ?events= mask) may sit unused before
+	// getEventSub reclaims it; maxEventSubs bounds how many ad-hoc
+	// subscriptions may exist at once. Without these, every distinct
+	// mask leaked a logger subscription, a polling goroutine and a
+	// 1000-event ring forever. The default and disk masks are exempt:
+	// the GUI long-polls them continuously, and a fresh subscription
+	// would lose the event IDs its `since` cursor refers to.
+	eventSubIdleTimeout   = time.Hour
+	maxEventSubs          = 32
 	defaultEventTimeout   = time.Minute
 	httpsCertLifetimeDays = 820
 )
@@ -78,6 +93,8 @@ type service struct {
 	statics              *staticsServer
 	model                model.Model
 	eventSubs            map[events.EventType]events.BufferedSubscription
+	eventSubsRaw         map[events.EventType]events.Subscription
+	eventSubsLastUsed    map[events.EventType]time.Time
 	eventSubsMut         sync.Mutex
 	evLogger             events.Logger
 	discoverer           discover.Manager
@@ -117,6 +134,8 @@ func New(id protocol.DeviceID, cfg config.Wrapper, assetDir, tlsDefaultCommonNam
 			DefaultEventMask: defaultSub,
 			DiskEventMask:    diskSub,
 		},
+		eventSubsRaw:         map[events.EventType]events.Subscription{},
+		eventSubsLastUsed:    map[events.EventType]time.Time{},
 		evLogger:             evLogger,
 		discoverer:           discoverer,
 		connectionsService:   connectionsService,
@@ -1404,13 +1423,62 @@ func (*service) getEventMask(evs string) events.EventType {
 
 func (s *service) getEventSub(mask events.EventType) events.BufferedSubscription {
 	s.eventSubsMut.Lock()
+	defer s.eventSubsMut.Unlock()
+
+	if s.eventSubsRaw == nil {
+		// Service built without New (tests); the seeded default/disk
+		// subscriptions have no raw subscription to unsubscribe.
+		s.eventSubsRaw = make(map[events.EventType]events.Subscription)
+		s.eventSubsLastUsed = make(map[events.EventType]time.Time)
+	}
+
+	// Reclaim ad-hoc subscriptions idle for longer than
+	// eventSubIdleTimeout. Each distinct mask used to hold a logger
+	// subscription, a polling goroutine and a 1000-event ring forever.
+	// The default and disk masks are never reclaimed (see const block).
+	now := time.Now()
+	for m, lastUsed := range s.eventSubsLastUsed {
+		if m != DefaultEventMask && m != DiskEventMask && now.Sub(lastUsed) > eventSubIdleTimeout {
+			if raw, ok := s.eventSubsRaw[m]; ok {
+				raw.Unsubscribe()
+			}
+			delete(s.eventSubs, m)
+			delete(s.eventSubsRaw, m)
+			delete(s.eventSubsLastUsed, m)
+		}
+	}
+
 	bufsub, ok := s.eventSubs[mask]
 	if !ok {
+		// Bound the number of live ad-hoc subscriptions: evict the
+		// least recently used one before creating another, so a client
+		// varying the mask cannot grow the set without limit.
+		if mask != DefaultEventMask && mask != DiskEventMask && len(s.eventSubs) >= maxEventSubs+2 {
+			var lruMask events.EventType
+			var lruTime time.Time
+			for m, lastUsed := range s.eventSubsLastUsed {
+				if m == DefaultEventMask || m == DiskEventMask {
+					continue
+				}
+				if lruTime.IsZero() || lastUsed.Before(lruTime) {
+					lruMask, lruTime = m, lastUsed
+				}
+			}
+			if !lruTime.IsZero() {
+				if raw, ok := s.eventSubsRaw[lruMask]; ok {
+					raw.Unsubscribe()
+				}
+				delete(s.eventSubs, lruMask)
+				delete(s.eventSubsRaw, lruMask)
+				delete(s.eventSubsLastUsed, lruMask)
+			}
+		}
 		evsub := s.evLogger.Subscribe(mask)
 		bufsub = events.NewBufferedSubscription(evsub, EventSubBufferSize)
 		s.eventSubs[mask] = bufsub
+		s.eventSubsRaw[mask] = evsub
 	}
-	s.eventSubsMut.Unlock()
+	s.eventSubsLastUsed[mask] = now
 
 	return bufsub
 }
@@ -1831,8 +1899,19 @@ func fileIntfJSONMap(f protocol.FileInfo) fileIntfJSON {
 		PreviousBlocksHash: f.PreviousBlocksHash,
 	}
 	if f.HasPermissionBits() {
-		perm := fmt.Sprintf("%#o", f.FilePermissions())
-		out.Permissions = &perm
+		// "%#o": a leading 0, except 0 itself renders as "0".
+		// Built in a stack buffer with AppendUint instead of Sprintf.
+		perm := f.FilePermissions()
+		var buf [12]byte // "%#o" of a uint32 is at most 12 chars
+		var permStr string
+		if perm == 0 {
+			permStr = "0"
+		} else {
+			buf[0] = '0'
+			n := len(strconv.AppendUint(buf[1:1], uint64(perm), 8))
+			permStr = string(buf[:1+n])
+		}
+		out.Permissions = &permStr
 	}
 	return out
 }
@@ -1840,9 +1919,10 @@ func fileIntfJSONMap(f protocol.FileInfo) fileIntfJSON {
 type jsonVersionVector protocol.Vector
 
 func (v jsonVersionVector) MarshalJSON() ([]byte, error) {
-	// Build ["id:value", ...] directly. Counter IDs render through
-	// ShortID.String (base32, no JSON escaping needed), values are
-	// decimal; this avoids Sprintf and the intermediate []string.
+	// Build ["id:value", ...] directly. Counter IDs are base32-encoded
+	// straight into the output buffer from a stack array (ShortID.String
+	// would allocate the encoded string); values are decimal; this
+	// avoids Sprintf and the intermediate []string.
 	buf := make([]byte, 0, len(v.Counters)*16)
 	buf = append(buf, '[')
 	for i, c := range v.Counters {
@@ -1850,7 +1930,16 @@ func (v jsonVersionVector) MarshalJSON() ([]byte, error) {
 			buf = append(buf, ',')
 		}
 		buf = append(buf, '"')
-		buf = append(buf, c.ID.String()...)
+		if c.ID != 0 {
+			// Same rendering as ShortID.String: base32 of the 8
+			// big-endian bytes, truncated to ShortIDStringLength.
+			// ShortID 0 renders as "".
+			var id [8]byte
+			binary.BigEndian.PutUint64(id[:], uint64(c.ID))
+			var enc [16]byte
+			base32.StdEncoding.Encode(enc[:], id[:])
+			buf = append(buf, enc[:protocol.ShortIDStringLength]...)
+		}
 		buf = append(buf, ':')
 		buf = strconv.AppendUint(buf, c.Value, 10)
 		buf = append(buf, '"')

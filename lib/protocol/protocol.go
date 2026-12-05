@@ -856,6 +856,124 @@ func (c *rawConnection) writeMessage(msg proto.Message) error {
 	}()
 
 	size := proto.Size(msg)
+	if idx, ok := msg.(*bep.Index); ok {
+		// Inline wire size of the Index, avoiding the reflective
+		// proto.Size walk over every file and block. The size feeds the
+		// buffer allocation and the length prefix below, so it must be
+		// exact: an undersize panics in MarshalTo, an oversize corrupts
+		// the length prefix, and either fails loudly.
+		//
+		// It must stay in sync with the Index and FileInfo messages in
+		// proto/bep/bep.proto; TestFileInfoWireSizeRandom verifies it
+		// against proto.Size on randomized indexes. The encoding is
+		// proto3: scalar fields holding their zero value are omitted,
+		// message fields are present when non-nil, a nil element of a
+		// repeated message field counts as an empty message, and the
+		// local-only fields (1000-1003) count when set. Locally-built
+		// indexes carry no unknown fields.
+		size = protoStringFieldSize(1, idx.Folder)
+		for _, f := range idx.Files {
+			fileSize := 0
+			if f != nil {
+				fileSize += protoStringFieldSize(1, f.Name)
+				fileSize += protoVarintFieldSize(2, uint64(int32(f.Type)))
+				fileSize += protoVarintFieldSize(3, uint64(f.Size))
+				fileSize += protoVarintFieldSize(4, uint64(f.Permissions))
+				fileSize += protoVarintFieldSize(5, uint64(f.ModifiedS))
+				fileSize += protoBoolFieldSize(6, f.Deleted)
+				fileSize += protoBoolFieldSize(7, f.Invalid)
+				fileSize += protoBoolFieldSize(8, f.NoPermissions)
+				if f.Version != nil {
+					versionSize := 0
+					for _, c := range f.Version.Counters {
+						counterSize := 0
+						if c != nil {
+							counterSize += protoVarintFieldSize(1, c.Id)
+							counterSize += protoVarintFieldSize(2, c.Value)
+						}
+						versionSize += protoMessageFieldSize(1, counterSize)
+					}
+					fileSize += protoMessageFieldSize(9, versionSize)
+				}
+				fileSize += protoVarintFieldSize(10, uint64(f.Sequence))
+				fileSize += protoVarintFieldSize(11, uint64(int64(f.ModifiedNs)))
+				fileSize += protoVarintFieldSize(12, f.ModifiedBy)
+				fileSize += protoVarintFieldSize(13, uint64(int64(f.BlockSize)))
+				if f.Platform != nil {
+					platformSize := 0
+					if f.Platform.Unix != nil {
+						platformSize += protoMessageFieldSize(1, protoStringFieldSize(1, f.Platform.Unix.OwnerName)+protoStringFieldSize(2, f.Platform.Unix.GroupName)+protoVarintFieldSize(3, uint64(int64(f.Platform.Unix.Uid)))+protoVarintFieldSize(4, uint64(int64(f.Platform.Unix.Gid))))
+					}
+					if f.Platform.Windows != nil {
+						platformSize += protoMessageFieldSize(2, protoStringFieldSize(1, f.Platform.Windows.OwnerName)+protoBoolFieldSize(2, f.Platform.Windows.OwnerIsGroup))
+					}
+					if f.Platform.Linux != nil {
+						xattrSize := 0
+						for _, a := range f.Platform.Linux.Xattrs {
+							attrSize := 0
+							if a != nil {
+								attrSize = protoStringFieldSize(1, a.Name) + protoBytesFieldSize(2, a.Value)
+							}
+							xattrSize += protoMessageFieldSize(1, attrSize)
+						}
+						platformSize += protoMessageFieldSize(3, xattrSize)
+					}
+					if f.Platform.Darwin != nil {
+						xattrSize := 0
+						for _, a := range f.Platform.Darwin.Xattrs {
+							attrSize := 0
+							if a != nil {
+								attrSize = protoStringFieldSize(1, a.Name) + protoBytesFieldSize(2, a.Value)
+							}
+							xattrSize += protoMessageFieldSize(1, attrSize)
+						}
+						platformSize += protoMessageFieldSize(4, xattrSize)
+					}
+					if f.Platform.Freebsd != nil {
+						xattrSize := 0
+						for _, a := range f.Platform.Freebsd.Xattrs {
+							attrSize := 0
+							if a != nil {
+								attrSize = protoStringFieldSize(1, a.Name) + protoBytesFieldSize(2, a.Value)
+							}
+							xattrSize += protoMessageFieldSize(1, attrSize)
+						}
+						platformSize += protoMessageFieldSize(5, xattrSize)
+					}
+					if f.Platform.Netbsd != nil {
+						xattrSize := 0
+						for _, a := range f.Platform.Netbsd.Xattrs {
+							attrSize := 0
+							if a != nil {
+								attrSize = protoStringFieldSize(1, a.Name) + protoBytesFieldSize(2, a.Value)
+							}
+							xattrSize += protoMessageFieldSize(1, attrSize)
+						}
+						platformSize += protoMessageFieldSize(6, xattrSize)
+					}
+					fileSize += protoMessageFieldSize(14, platformSize)
+				}
+				for _, b := range f.Blocks {
+					blockSize := 0
+					if b != nil {
+						blockSize += protoVarintFieldSize(1, uint64(b.Offset))
+						blockSize += protoVarintFieldSize(2, uint64(int64(b.Size)))
+						blockSize += protoBytesFieldSize(3, b.Hash)
+					}
+					fileSize += protoMessageFieldSize(16, blockSize)
+				}
+				fileSize += protoBytesFieldSize(17, f.SymlinkTarget)
+				fileSize += protoBytesFieldSize(18, f.BlocksHash)
+				fileSize += protoBytesFieldSize(19, f.Encrypted)
+				fileSize += protoBytesFieldSize(20, f.PreviousBlocksHash)
+				fileSize += protoVarintFieldSize(1000, uint64(f.LocalFlags))
+				fileSize += protoBytesFieldSize(1001, f.VersionHash)
+				fileSize += protoVarintFieldSize(1003, uint64(int64(f.EncryptionTrailerSize)))
+			}
+			size += protoMessageFieldSize(2, fileSize)
+		}
+		size += protoVarintFieldSize(3, uint64(idx.LastSequence))
+	}
 	hdr := &bep.Header{
 		Type: typeOf(msg),
 	}
@@ -936,8 +1054,6 @@ func (c *rawConnection) writeCompressedMessage(msg proto.Message, marshaled []by
 
 	cOverhead := 2 + hdrSize + 4
 
-	metricDeviceSentUncompressedBytes.WithLabelValues(c.idString).Add(float64(cOverhead + len(marshaled)))
-
 	// The compressed size may be at most n-n/32 = .96875*n bytes,
 	// I.e., if we can't save at least 3.125% bandwidth, we forgo compression.
 	// This number is arbitrary but cheap to compute.
@@ -950,6 +1066,11 @@ func (c *rawConnection) writeCompressedMessage(msg proto.Message, marshaled []by
 	if err != nil {
 		return false, nil
 	}
+
+	// Count the uncompressed bytes only once compression has succeeded.
+	// On failure the caller falls back to sending uncompressed and counts
+	// the message there, so counting here too would count it twice.
+	metricDeviceSentUncompressedBytes.WithLabelValues(c.idString).Add(float64(cOverhead + len(marshaled)))
 
 	// Header length
 	binary.BigEndian.PutUint16(buf, uint16(hdrSize))

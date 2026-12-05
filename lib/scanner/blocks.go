@@ -23,11 +23,11 @@ type Counter interface {
 	Update(bytes int64)
 }
 
-const bufSize = 32 << 10 // 32k
+const bufSize = 128 << 10 // 128k
 
 var bufPool = sync.Pool{
 	New: func() any {
-		return new([bufSize]byte) // 32k buffer
+		return new([bufSize]byte) // 128k buffer
 	},
 }
 

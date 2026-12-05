@@ -961,7 +961,9 @@ func (c *rawConnection) writeCompressedMessage(msg proto.Message, marshaled []by
 	binary.BigEndian.PutUint32(buf[2+hdrSize:], uint32(compressedSize))
 
 	n, err := c.cw.Write(buf[:totSize])
-	l.Debugf("wrote %d bytes on the wire (2 bytes length, %d bytes header, 4 bytes message length, %d bytes message (%d uncompressed)), err=%v", n, hdrSize, compressedSize, len(marshaled), err)
+	if l.ShouldDebug("protocol") {
+		l.Debugf("wrote %d bytes on the wire (2 bytes length, %d bytes header, 4 bytes message length, %d bytes message (%d uncompressed)), err=%v", n, hdrSize, compressedSize, len(marshaled), err)
+	}
 	if err != nil {
 		return true, fmt.Errorf("writing message: %w", err)
 	}

@@ -1658,6 +1658,17 @@ func (f *sendReceiveFolder) pullBlock(ctx context.Context, state pullBlockState,
 	temporary := f.model.blockAvailabilityFromTemporaryRLocked(f.FolderConfiguration, state.file, state.block)
 	f.model.mut.RUnlock()
 	candidates := append(append([]Availability{}, state.fileAvailability...), temporary...)
+	// refreshed records whether the snapshot has already been recomputed
+	// once below. A device that connects mid-file (and whose index has
+	// landed) is invisible to the per-file snapshot, so when the
+	// candidate list runs out, recompute it once locally instead of
+	// failing the block and the file right away. This runs only on the
+	// failure path: while any candidate remains, no extra query happens
+	// and the per-block cost stays as measured. The recomputed list is
+	// kept local: state.fileAvailability is immutable and shared by the
+	// concurrent pullBlock goroutines, so writing it back would race;
+	// each block that runs out of candidates refreshes its own copy.
+	refreshed := false
 loop:
 	for {
 		select {
@@ -1672,6 +1683,15 @@ loop:
 		// file).
 		found := activity.leastBusy(candidates)
 		if found == -1 {
+			if !refreshed {
+				refreshed = true
+				f.model.mut.RLock()
+				temporary = f.model.blockAvailabilityFromTemporaryRLocked(f.FolderConfiguration, state.file, state.block)
+				f.model.mut.RUnlock()
+				fresh := f.model.fileAvailability(f.FolderConfiguration, state.file)
+				candidates = append(append([]Availability{}, fresh...), temporary...)
+				continue
+			}
 			if lastError != nil {
 				state.fail(fmt.Errorf("pull: %w", lastError))
 			} else {

@@ -59,6 +59,21 @@ func (v *Vector) ToWire() *bep.Vector {
 	}
 }
 
+// wireSize returns the size of v as serialized by ToWire, without building
+// the wire representation. See FileInfo.WireSize.
+func (v *Vector) wireSize() int {
+	size := 0
+	for i := range v.Counters {
+		size += protoMessageFieldSize(1, v.Counters[i].wireSize())
+	}
+	return size
+}
+
+// wireSize returns the size of c as serialized by toWire.
+func (c *Counter) wireSize() int {
+	return protoVarintFieldSize(1, uint64(c.ID)) + protoVarintFieldSize(2, c.Value)
+}
+
 func VectorFromWire(w *bep.Vector) Vector {
 	var v Vector
 	if w == nil || len(w.Counters) == 0 {
@@ -155,7 +170,7 @@ func (v Vector) Merge(b Vector) Vector {
 	var vi, bi int
 	for bi < len(b.Counters) {
 		if vi == len(v.Counters) {
-			// We've reach the end of v, all that remains are appends
+			// We have reach the end of v, all that remains are appends
 			return Vector{Counters: append(v.Counters, b.Counters[bi:]...)}
 		}
 
@@ -198,21 +213,18 @@ func (v Vector) Equal(b Vector) bool {
 // LesserEqual returns true when the two vectors are equivalent or v is Lesser
 // than b.
 func (v Vector) LesserEqual(b Vector) bool {
-	comp := v.Compare(b)
-	return comp == Lesser || comp == Equal
+	return v.Compare(b) == Lesser || v.Compare(b) == Equal
 }
 
 // GreaterEqual returns true when the two vectors are equivalent or v is Greater
 // than b.
 func (v Vector) GreaterEqual(b Vector) bool {
-	comp := v.Compare(b)
-	return comp == Greater || comp == Equal
+	return v.Compare(b) == Greater || v.Compare(b) == Equal
 }
 
 // Concurrent returns true when the two vectors are concurrent.
 func (v Vector) Concurrent(b Vector) bool {
-	comp := v.Compare(b)
-	return comp == ConcurrentGreater || comp == ConcurrentLesser
+	return v.Compare(b) == ConcurrentGreater || v.Compare(b) == ConcurrentLesser
 }
 
 // Counter returns the current value of the given counter ID.

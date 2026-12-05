@@ -9,6 +9,7 @@ package sqlite
 import (
 	"cmp"
 	"database/sql/driver"
+	"encoding/binary"
 	"errors"
 	"iter"
 	"slices"
@@ -91,6 +92,10 @@ type indirectFI struct {
 	BlProtobuf []byte
 	Size       int64 // not used
 	Modified   int64 // not used
+	// SkipBlocks makes FileInfo return a truncated FileInfo whose Blocks
+	// has the right length (zero BlockInfos) but no decoded contents,
+	// for iterators whose consumers only need the block count.
+	SkipBlocks bool
 }
 
 func (i indirectFI) FileInfo() (protocol.FileInfo, error) {
@@ -98,17 +103,76 @@ func (i indirectFI) FileInfo() (protocol.FileInfo, error) {
 	if err := proto.Unmarshal(i.FiProtobuf, &fi); err != nil {
 		return protocol.FileInfo{}, wrap(err, "unmarshal fileinfo")
 	}
+	fi.Name = osutil.NativeFilename(fi.Name)
+	// Undo earlier behaviour of setting a synthetic size on dirs.
+	if fi.Type != protocol.FileInfoTypeFile && fi.Size > 0 {
+		fi.Size = 0
+	}
+	if i.SkipBlocks {
+		// Count the block entries in the marshalled BlockList without
+		// unmarshalling it: each block is a length-delimited field
+		// (wire type 2) with field number 1 (proto/dbproto/structs.proto).
+		// Walk the wire format; on any malformed byte, fall through to
+		// the full decode below so the result stays correct.
+		count := 0
+		ok := true
+		rest := i.BlProtobuf
+		for len(rest) > 0 && ok {
+			tag, n := binary.Uvarint(rest)
+			if n <= 0 || tag == 0 {
+				ok = false
+				break
+			}
+			rest = rest[n:]
+			switch tag & 0x7 {
+			case 0: // varint
+				_, n := binary.Uvarint(rest)
+				if n <= 0 {
+					ok = false
+					break
+				}
+				rest = rest[n:]
+			case 1: // 64-bit
+				if len(rest) < 8 {
+					ok = false
+					break
+				}
+				rest = rest[8:]
+			case 2: // length-delimited
+				l, n := binary.Uvarint(rest)
+				if n <= 0 || l > uint64(len(rest)-n) {
+					ok = false
+					break
+				}
+				if tag>>3 == 1 {
+					count++
+				}
+				rest = rest[n+int(l):]
+			case 5: // 32-bit
+				if len(rest) < 4 {
+					ok = false
+					break
+				}
+				rest = rest[4:]
+			default:
+				ok = false
+			}
+		}
+		if ok {
+			f := protocol.FileInfoFromDBTruncated(&fi)
+			if count > 0 {
+				f.Blocks = make([]protocol.BlockInfo, count)
+			}
+			return f, nil
+		}
+		// Malformed blocklist bytes: fall through to the full decode.
+	}
 	if len(i.BlProtobuf) > 0 {
 		var bl dbproto.BlockList
 		if err := proto.Unmarshal(i.BlProtobuf, &bl); err != nil {
 			return protocol.FileInfo{}, wrap(err, "unmarshal blocklist")
 		}
 		fi.Blocks = bl.Blocks
-	}
-	fi.Name = osutil.NativeFilename(fi.Name)
-	// Undo earlier behaviour of setting a synthetic size on dirs.
-	if fi.Type != protocol.FileInfoTypeFile && fi.Size > 0 {
-		fi.Size = 0
 	}
 	return protocol.FileInfoFromDB(&fi), nil
 }

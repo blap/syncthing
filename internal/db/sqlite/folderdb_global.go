@@ -185,5 +185,8 @@ func (s *folderDB) neededGlobalFilesRemote(device protocol.DeviceID, selectOpts 
 		limit,
 		offset,
 	))
-	return itererr.Map(it, errFn, indirectFI.FileInfo)
+	return itererr.Map(it, errFn, func(ind indirectFI) (protocol.FileInfo, error) {
+		ind.SkipBlocks = true
+		return ind.FileInfo()
+	})
 }

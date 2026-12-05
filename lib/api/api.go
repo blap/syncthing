@@ -206,7 +206,7 @@ func sendJSON(w http.ResponseWriter, jsonObject any) {
 	w.Header().Set("Content-Type", "application/json")
 	// Marshalling might fail, in which case we should return a 500 with the
 	// actual error.
-	bs, err := json.MarshalIndent(jsonObject, "", "  ")
+	bs, err := json.Marshal(jsonObject)
 	if err != nil {
 		// This Marshal() can't fail though.
 		bs, _ = json.Marshal(map[string]string{"error": err.Error()})
@@ -1776,31 +1776,58 @@ type jsonFileInfo protocol.FileInfo
 
 func (f jsonFileInfo) MarshalJSON() ([]byte, error) {
 	m := fileIntfJSONMap(protocol.FileInfo(f))
-	m["numBlocks"] = len(f.Blocks)
+	m.NumBlocks = len(f.Blocks)
 	return json.Marshal(m)
 }
 
-func fileIntfJSONMap(f protocol.FileInfo) map[string]any {
-	out := map[string]any{
-		"name":               f.FileName(),
-		"type":               f.FileType().String(),
-		"size":               f.Size,
-		"deleted":            f.IsDeleted(),
-		"invalid":            f.IsInvalid(),
-		"ignored":            f.IsIgnored(),
-		"mustRescan":         f.MustRescan(),
-		"noPermissions":      !f.HasPermissionBits(),
-		"modified":           f.ModTime(),
-		"modifiedBy":         f.FileModifiedBy().String(),
-		"sequence":           f.SequenceNo(),
-		"version":            jsonVersionVector(f.FileVersion()),
-		"localFlags":         f.FileLocalFlags(),
-		"platform":           f.PlatformData(),
-		"blocksHash":         f.FileBlocksHash(),
-		"previousBlocksHash": f.PreviousBlocksHash,
+// fileIntfJSON is the JSON shape of a FileInfo in API responses. It holds
+// the same fields fileIntfJSONMap used to put in a map, as a struct so the
+// encoder does not pay for map building, key sorting and boxing values
+// through any. Key order in the output follows field order here, not
+// alphabetical map order; parsed JSON content is identical.
+type fileIntfJSON struct {
+	Name               string                `json:"name"`
+	Type               string                `json:"type"`
+	Size               int64                 `json:"size"`
+	Deleted            bool                  `json:"deleted"`
+	Invalid            bool                  `json:"invalid"`
+	Ignored            bool                  `json:"ignored"`
+	MustRescan         bool                  `json:"mustRescan"`
+	NoPermissions      bool                  `json:"noPermissions"`
+	Modified           time.Time             `json:"modified"`
+	ModifiedBy         string                `json:"modifiedBy"`
+	Sequence           int64                 `json:"sequence"`
+	Version            jsonVersionVector     `json:"version"`
+	LocalFlags         protocol.FlagLocal    `json:"localFlags"`
+	Platform           protocol.PlatformData `json:"platform"`
+	BlocksHash         []byte                `json:"blocksHash"`
+	PreviousBlocksHash []byte                `json:"previousBlocksHash"`
+	NumBlocks          int                   `json:"numBlocks"`
+	Permissions        *string               `json:"permissions,omitempty"`
+}
+
+func fileIntfJSONMap(f protocol.FileInfo) fileIntfJSON {
+	out := fileIntfJSON{
+		Name:               f.FileName(),
+		Type:               f.FileType().String(),
+		Size:               f.Size,
+		Deleted:            f.IsDeleted(),
+		Invalid:            f.IsInvalid(),
+		Ignored:            f.IsIgnored(),
+		MustRescan:         f.MustRescan(),
+		NoPermissions:      !f.HasPermissionBits(),
+		Modified:           f.ModTime(),
+		ModifiedBy:         f.FileModifiedBy().String(),
+		Sequence:           f.SequenceNo(),
+		Version:            jsonVersionVector(f.FileVersion()),
+		LocalFlags:         f.FileLocalFlags(),
+		Platform:           f.PlatformData(),
+		BlocksHash:         f.FileBlocksHash(),
+		PreviousBlocksHash: f.PreviousBlocksHash,
 	}
 	if f.HasPermissionBits() {
-		out["permissions"] = fmt.Sprintf("%#o", f.FilePermissions())
+		perm := fmt.Sprintf("%#o", f.FilePermissions())
+		out.Permissions = &perm
 	}
 	return out
 }
@@ -1808,11 +1835,23 @@ func fileIntfJSONMap(f protocol.FileInfo) map[string]any {
 type jsonVersionVector protocol.Vector
 
 func (v jsonVersionVector) MarshalJSON() ([]byte, error) {
-	res := make([]string, len(v.Counters))
+	// Build ["id:value", ...] directly. Counter IDs render through
+	// ShortID.String (base32, no JSON escaping needed), values are
+	// decimal; this avoids Sprintf and the intermediate []string.
+	buf := make([]byte, 0, len(v.Counters)*16)
+	buf = append(buf, '[')
 	for i, c := range v.Counters {
-		res[i] = fmt.Sprintf("%v:%d", c.ID, c.Value)
+		if i > 0 {
+			buf = append(buf, ',')
+		}
+		buf = append(buf, '"')
+		buf = append(buf, c.ID.String()...)
+		buf = append(buf, ':')
+		buf = strconv.AppendUint(buf, c.Value, 10)
+		buf = append(buf, '"')
 	}
-	return json.Marshal(res)
+	buf = append(buf, ']')
+	return buf, nil
 }
 
 func dirNames(dir string) []string {

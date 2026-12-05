@@ -1160,7 +1160,18 @@ func (f *sendReceiveFolder) handleFile(ctx context.Context, file protocol.FileIn
 		return err
 	}
 
-	have, _ := blockDiff(curFile.Blocks, file.Blocks)
+	// Count blocks already present in the current file, using the same
+	// prefix comparison as blockDiff. Only the count is needed here, so
+	// avoid allocating the have/need lists.
+	have := 0
+	for i := range file.Blocks {
+		if i >= len(curFile.Blocks) {
+			break
+		}
+		if bytes.Equal(file.Blocks[i].Hash, curFile.Blocks[i].Hash) {
+			have++
+		}
+	}
 
 	tempName := fs.TempName(file.Name)
 
@@ -1199,7 +1210,7 @@ func (f *sendReceiveFolder) handleFile(ctx context.Context, file protocol.FileIn
 	cs := copyBlocksState{
 		sharedPullerState: s,
 		blocks:            blocks,
-		have:              len(have),
+		have:              have,
 	}
 
 	copyChan <- cs
@@ -1481,15 +1492,8 @@ func (f *sendReceiveFolder) copyBlock(ctx context.Context, block protocol.BlockI
 // Returns true when the block was successfully copied.
 // The passed buffer must be large enough to accommodate the block.
 func (f *sendReceiveFolder) copyBlockFromFolder(ctx context.Context, folderID string, block protocol.BlockInfo, state copyBlocksState, ffs fs.Filesystem, buf []byte) bool {
-	candidates, err := itererr.Collect(f.model.sdb.AllLocalBlocksWithHash(folderID, block.Hash))
-	if err != nil {
-		// We just ignore this and continue pulling instead (though there's
-		// a good chance that will fail too, if the DB is unhealthy).
-		f.sl.DebugContext(ctx, "Failed to get block information from database", "blockHash", block.Hash, slogutil.FilePath(state.file.Name), slogutil.Error(err))
-		return false
-	}
-
-	for _, e := range candidates {
+	blocks, errFn := f.model.sdb.AllLocalBlocksWithHash(folderID, block.Hash)
+	for e := range blocks {
 		if !f.copyBlockFromFile(ctx, e.FileName, e.Offset, state, ffs, block, buf) {
 			if state.failed() != nil {
 				return false
@@ -1503,6 +1507,12 @@ func (f *sendReceiveFolder) copyBlockFromFolder(ctx context.Context, folderID st
 			state.copiedFromElsewhere(block.Size)
 		}
 		return true
+	}
+
+	if err := errFn(); err != nil {
+		// We just ignore this and continue pulling instead (though there's
+		// a good chance that will fail too, if the DB is unhealthy).
+		f.sl.DebugContext(ctx, "Failed to get block information from database", "blockHash", block.Hash, slogutil.FilePath(state.file.Name), slogutil.Error(err))
 	}
 
 	return false

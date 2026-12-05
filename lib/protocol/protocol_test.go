@@ -307,6 +307,41 @@ func TestWriteCompressed(t *testing.T) {
 				size, c.cr.Tot())
 		}
 	}
+
+	// An Index with a block hash of invalid length must be rejected on
+	// receipt, even though protovalidate.Validate is skipped for indexes.
+	// A 48-byte hash (encrypted blocks) must still be accepted.
+	buf := new(bytes.Buffer)
+	c := &rawConnection{
+		cr:          &countingReader{Reader: buf},
+		cw:          &countingWriter{Writer: buf},
+		compression: CompressionNever,
+	}
+	for _, hashLen := range []int{31, 48} {
+		idx := (&Index{
+			Folder: "default",
+			Files: []FileInfo{{
+				Name:   "foo",
+				Type:   FileInfoTypeFile,
+				Blocks: []BlockInfo{{Size: 1234, Offset: 0, Hash: make([]byte, hashLen)}},
+			}},
+		}).toWire()
+		if err := c.writeMessage(idx); err != nil {
+			t.Fatal(err)
+		}
+		got, err := c.readMessage(make([]byte, 4))
+		if hashLen == 31 {
+			if err == nil {
+				t.Errorf("expected error reading index with %d-byte block hash, got %v", hashLen, got)
+			} else if !strings.Contains(err.Error(), "block hash length") {
+				// The rejection must come from the inline checks in
+				// readMessageAfterHeader, not from protovalidate.
+				t.Errorf("expected inline block hash length error, got %v", err)
+			}
+		} else if err != nil {
+			t.Errorf("unexpected error reading index with %d-byte block hash: %v", hashLen, err)
+		}
+	}
 }
 
 func TestLZ4Compression(t *testing.T) {

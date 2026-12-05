@@ -571,7 +571,39 @@ func (c *rawConnection) readMessageAfterHeader(hdr *bep.Header, fourByteBuf []by
 	if err := proto.Unmarshal(buf, msg); err != nil {
 		return nil, fmt.Errorf("unmarshalling message: %w", err)
 	}
-	if err := protovalidate.Validate(msg); err != nil {
+
+	// Index messages skip the generic protovalidate.Validate: it costs
+	// ~2.4 MB and ~100k allocations per 100-file x 500-block index, and
+	// the invariants it enforces on file metadata are covered by
+	// checkIndexConsistency in dispatcherLoop plus the cheap inline
+	// checks below, which cover what checkFileInfoConsistency does not:
+	// block hash length (32 bytes plaintext, 48 bytes encrypted),
+	// file name length (max 32767 per proto/bep/bep.proto) and
+	// non-negative file size. All other message types still go through
+	// protovalidate.Validate.
+	isIndex := false
+	var files []*bep.FileInfo
+	switch m := msg.(type) {
+	case *bep.Index:
+		files, isIndex = m.Files, true
+	case *bep.IndexUpdate:
+		files, isIndex = m.Files, true
+	}
+	if isIndex {
+		for _, f := range files {
+			if len(f.Name) > 32767 {
+				return nil, fmt.Errorf("validating message: file name exceeds maximum length 32767")
+			}
+			if f.Size < 0 {
+				return nil, fmt.Errorf("validating message: file size %d is negative", f.Size)
+			}
+			for _, b := range f.Blocks {
+				if l := len(b.Hash); l != 32 && l != 48 {
+					return nil, fmt.Errorf("validating message: block hash length %d, expected 32 or 48", l)
+				}
+			}
+		}
+	} else if err := protovalidate.Validate(msg); err != nil {
 		return nil, fmt.Errorf("validating message: %w", err)
 	}
 
@@ -825,7 +857,24 @@ func (c *rawConnection) writeMessage(msg proto.Message) error {
 		return fmt.Errorf("marshalling message: %w", err)
 	}
 
-	if c.shouldCompressMessage(msg) {
+	// Inline of shouldCompressMessage using the already-computed size,
+	// avoiding another proto.Size walk over the message.
+	// shouldCompressMessage itself stays in place (unused now).
+	compress := false
+	switch c.compression {
+	case CompressionNever:
+		// Never compress
+	case CompressionAlways:
+		// Use compression for large enough messages
+		compress = size >= compressionThreshold
+	case CompressionMetadata:
+		_, isResponse := msg.(*bep.Response)
+		// Compress if it's large enough and not a response message
+		compress = !isResponse && size >= compressionThreshold
+	default:
+		panic("unknown compression setting")
+	}
+	if compress {
 		ok, err := c.writeCompressedMessage(msg, buf[overhead:])
 		if ok {
 			return err

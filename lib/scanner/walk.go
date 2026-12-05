@@ -469,7 +469,9 @@ func (w *walker) walkRegular(ctx context.Context, relPath string, info fs.FileIn
 	f = w.updateFileInfo(f, curFile)
 	f.NoPermissions = w.IgnorePerms
 	f.RawBlockSize = int32(blockSize)
-	l.Debugln(w, "checking:", f)
+	if l.ShouldDebug("scanner") {
+		l.Debugln(w, "checking:", f)
+	}
 
 	f.New = !hasCurFile
 
@@ -482,7 +484,9 @@ func (w *walker) walkRegular(ctx context.Context, relPath string, info fs.FileIn
 			IgnoreOwnership: !w.ScanOwnership,
 			IgnoreXattrs:    !w.ScanXattrs,
 		}) {
-			l.Debugln(w, "unchanged:", curFile)
+			if l.ShouldDebug("scanner") {
+				l.Debugln(w, "unchanged:", curFile)
+			}
 			return nil
 		}
 		if curFile.ShouldConflict() && !f.ShouldConflict() {
@@ -495,10 +499,14 @@ func (w *walker) walkRegular(ctx context.Context, relPath string, info fs.FileIn
 			// of the cluster, but e.g. a local change.
 			f.Version = f.Version.DropOthers(w.ShortID)
 		}
-		l.Debugln(w, "rescan:", curFile)
+		if l.ShouldDebug("scanner") {
+			l.Debugln(w, "rescan:", curFile)
+		}
 	}
 
-	l.Debugln(w, "to hash:", relPath, f)
+	if l.ShouldDebug("scanner") {
+		l.Debugln(w, "to hash:", relPath, f)
+	}
 
 	select {
 	case toHashChan <- f:
@@ -518,7 +526,9 @@ func (w *walker) walkDir(ctx context.Context, relPath string, info fs.FileInfo, 
 	}
 	f = w.updateFileInfo(f, curFile)
 	f.NoPermissions = w.IgnorePerms
-	l.Debugln(w, "checking:", f)
+	if l.ShouldDebug("scanner") {
+		l.Debugln(w, "checking:", f)
+	}
 
 	f.New = !hasCurFile
 
@@ -531,7 +541,9 @@ func (w *walker) walkDir(ctx context.Context, relPath string, info fs.FileInfo, 
 			IgnoreOwnership: !w.ScanOwnership,
 			IgnoreXattrs:    !w.ScanXattrs,
 		}) {
-			l.Debugln(w, "unchanged:", curFile)
+			if l.ShouldDebug("scanner") {
+				l.Debugln(w, "unchanged:", curFile)
+			}
 			return nil
 		}
 		if curFile.ShouldConflict() && !f.ShouldConflict() {
@@ -544,10 +556,14 @@ func (w *walker) walkDir(ctx context.Context, relPath string, info fs.FileInfo, 
 			// of the cluster, but e.g. a local change.
 			f.Version = f.Version.DropOthers(w.ShortID)
 		}
-		l.Debugln(w, "rescan:", curFile)
+		if l.ShouldDebug("scanner") {
+			l.Debugln(w, "rescan:", curFile)
+		}
 	}
 
-	l.Debugln(w, "dir:", relPath, f)
+	if l.ShouldDebug("scanner") {
+		l.Debugln(w, "dir:", relPath, f)
+	}
 
 	select {
 	case finishedChan <- ScanResult{File: f}:
@@ -572,7 +588,9 @@ func (w *walker) walkSymlink(ctx context.Context, relPath string, info fs.FileIn
 
 	curFile, hasCurFile := w.CurrentFiler.CurrentFile(relPath)
 	f = w.updateFileInfo(f, curFile)
-	l.Debugln(w, "checking:", f)
+	if l.ShouldDebug("scanner") {
+		l.Debugln(w, "checking:", f)
+	}
 
 	f.New = !hasCurFile
 
@@ -585,7 +603,9 @@ func (w *walker) walkSymlink(ctx context.Context, relPath string, info fs.FileIn
 			IgnoreOwnership: !w.ScanOwnership,
 			IgnoreXattrs:    !w.ScanXattrs,
 		}) {
-			l.Debugln(w, "unchanged:", curFile, info.ModTime().Unix(), info.Mode()&fs.ModePerm)
+			if l.ShouldDebug("scanner") {
+				l.Debugln(w, "unchanged:", curFile, info.ModTime().Unix(), info.Mode()&fs.ModePerm)
+			}
 			return nil
 		}
 		if curFile.ShouldConflict() && !f.ShouldConflict() {
@@ -598,10 +618,14 @@ func (w *walker) walkSymlink(ctx context.Context, relPath string, info fs.FileIn
 			// of the cluster, but e.g. a local change.
 			f.Version = f.Version.DropOthers(w.ShortID)
 		}
-		l.Debugln(w, "rescan:", curFile)
+		if l.ShouldDebug("scanner") {
+			l.Debugln(w, "rescan:", curFile)
+		}
 	}
 
-	l.Debugln(w, "symlink:", relPath, f)
+	if l.ShouldDebug("scanner") {
+		l.Debugln(w, "symlink:", relPath, f)
+	}
 
 	select {
 	case finishedChan <- ScanResult{File: f}:

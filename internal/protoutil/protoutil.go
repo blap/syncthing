@@ -7,25 +7,25 @@
 package protoutil
 
 import (
-	"errors"
-
 	"google.golang.org/protobuf/proto"
 )
 
-var errBufferTooSmall = errors.New("buffer too small")
-
+// MarshalTo marshals pb into buf, which the caller must have sized to
+// proto.Size(pb) beforehand. A buffer too small to hold the message is
+// caught by the reallocation check below and panics, as is a zero-length
+// buffer for a non-empty message.
 func MarshalTo(buf []byte, pb proto.Message) (int, error) {
-	if sz := proto.Size(pb); len(buf) < sz {
-		return 0, errBufferTooSmall
-	} else if sz == 0 {
-		return 0, nil
-	}
 	opts := proto.MarshalOptions{}
 	bs, err := opts.MarshalAppend(buf[:0], pb)
 	if err != nil {
 		return 0, err
 	}
-	if &buf[0] != &bs[0] {
+	if len(bs) == 0 {
+		// The message marshals to nothing; nothing was written and there
+		// is no buffer to check.
+		return 0, nil
+	}
+	if len(buf) == 0 || &buf[0] != &bs[0] {
 		panic("can't happen: slice was reallocated")
 	}
 	return len(bs), nil

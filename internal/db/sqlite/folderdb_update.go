@@ -48,28 +48,68 @@ func (s *folderDB) Update(device protocol.DeviceID, fs []protocol.FileInfo, opti
 	defer tx.Rollback() //nolint:errcheck
 	txp := &txPreparedStmts{Tx: tx}
 
-	//nolint:sqlclosecheck
-	insertNameStmt, err := txp.Preparex(`
-		INSERT INTO file_names(name)
-		VALUES (?)
-		ON CONFLICT(name) DO UPDATE
-			SET name = excluded.name
-		RETURNING idx
-	`)
-	if err != nil {
-		return wrap(err, "prepare insert name")
-	}
-
-	//nolint:sqlclosecheck
-	insertVersionStmt, err := txp.Preparex(`
-		INSERT INTO file_versions (version)
-		VALUES (?)
-		ON CONFLICT(version) DO UPDATE
-			SET version = excluded.version
-		RETURNING idx
-	`)
-	if err != nil {
-		return wrap(err, "prepare insert version")
+	// Resolve all file names and versions with two batched upserts, instead
+	// of one Get per file per table. Names and versions repeat heavily
+	// across files, so only the distinct values are inserted and the
+	// resulting indexes are mapped back by string. This runs in the same
+	// transaction as the rest of the update, so a later failure rolls the
+	// inserts back too. Duplicate names or versions in one batch map to
+	// the same index.
+	nameIdxs := make(map[string]int64, len(fs))
+	versionIdxs := make(map[string]int64, len(fs))
+	if len(fs) > 0 {
+		names := make(map[string]struct{}, len(fs))
+		versions := make(map[string]struct{}, len(fs))
+		for _, f := range fs {
+			names[osutil.NormalizedFilename(f.Name)] = struct{}{}
+			versions[f.Version.String()] = struct{}{}
+		}
+		for _, batch := range []struct {
+			table  string
+			column string
+			values map[string]struct{}
+			idxs   map[string]int64
+		}{
+			{"file_names", "name", names, nameIdxs},
+			{"file_versions", "version", versions, versionIdxs},
+		} {
+			var sb strings.Builder
+			sb.WriteString("INSERT INTO " + batch.table + "(" + batch.column + ") VALUES ")
+			args := make([]any, 0, len(batch.values))
+			first := true
+			for v := range batch.values {
+				if !first {
+					sb.WriteString(", ")
+				}
+				first = false
+				sb.WriteString("(?)")
+				args = append(args, v)
+			}
+			sb.WriteString(" ON CONFLICT(" + batch.column + ") DO UPDATE SET " + batch.column + " = excluded." + batch.column + " RETURNING " + batch.column + ", idx")
+			//nolint:sqlclosecheck
+			stmt, err := txp.Preparex(sb.String())
+			if err != nil {
+				return wrap(err, "prepare insert "+batch.table)
+			}
+			rows, err := stmt.Queryx(args...)
+			if err != nil {
+				return wrap(err, "insert "+batch.table)
+			}
+			for rows.Next() {
+				var value string
+				var idx int64
+				if err := rows.Scan(&value, &idx); err != nil {
+					rows.Close()
+					return wrap(err, "insert "+batch.table)
+				}
+				batch.idxs[value] = idx
+			}
+			if err := rows.Err(); err != nil {
+				rows.Close()
+				return wrap(err, "insert "+batch.table)
+			}
+			rows.Close()
+		}
 	}
 
 	//nolint:sqlclosecheck
@@ -125,14 +165,14 @@ func (s *folderDB) Update(device protocol.DeviceID, fs []protocol.FileInfo, opti
 			remoteSeq = &f.Sequence
 		}
 
-		var nameIdx int64
-		if err := insertNameStmt.Get(&nameIdx, f.Name); err != nil {
-			return wrap(err, "insert name")
+		nameIdx, ok := nameIdxs[f.Name]
+		if !ok {
+			return fmt.Errorf("missing name index for %q", f.Name)
 		}
 
-		var versionIdx int64
-		if err := insertVersionStmt.Get(&versionIdx, f.Version.String()); err != nil {
-			return wrap(err, "insert version")
+		versionIdx, ok := versionIdxs[f.Version.String()]
+		if !ok {
+			return fmt.Errorf("missing version index for %q", f.Version.String())
 		}
 
 		var localSeq int64

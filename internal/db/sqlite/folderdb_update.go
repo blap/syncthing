@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"log/slog"
 	"slices"
+	"strings"
 
 	"github.com/jmoiron/sqlx"
 	"github.com/syncthing/syncthing/internal/db"
@@ -391,26 +392,46 @@ func (*folderDB) insertBlocksLocked(tx *txPreparedStmts, blocklistHash []byte, b
 	if len(blocks) == 0 {
 		return nil
 	}
-	bs := make([]map[string]any, len(blocks))
-	for i, b := range blocks {
-		bs[i] = map[string]any{
-			"hash":           b.Hash,
-			"blocklist_hash": blocklistHash,
-			"idx":            i,
-			"offset":         b.Offset,
-			"size":           b.Size,
+	// Insert blocks in multi-row batches, one statement per batch instead
+	// of one per block. Each row binds 5 variables, so a batch of
+	// insertBlocksBatchRows binds 500 variables, comfortably below
+	// SQLite's variable limit (very large block lists used to hit "too
+	// many variables" errors). Chunking also bounds the size of the
+	// generated statement and argument list.
+	for start := 0; start < len(blocks); start += insertBlocksBatchRows {
+		end := min(start+insertBlocksBatchRows, len(blocks))
+		if err := insertBlocksBatch(tx, blocklistHash, blocks[start:end], start); err != nil {
+			return err
 		}
 	}
+	return nil
+}
 
-	// Very large block lists (>8000 blocks) result in "too many variables"
-	// error. Chunk it to a reasonable size.
-	for chunk := range slices.Chunk(bs, 1000) {
-		if _, err := tx.NamedExec(`
-			INSERT OR IGNORE INTO blocks (hash, blocklist_hash, idx, offset, size)
-			VALUES (:hash, :blocklist_hash, :idx, :offset, :size)
-		`, chunk); err != nil {
-			return wrap(err)
+// insertBlocksBatchRows is the number of block rows inserted per statement
+// in insertBlocksLocked.
+const insertBlocksBatchRows = 100
+
+// insertBlocksBatch inserts a chunk of blocks with a single multi-row
+// INSERT statement. startIdx is the global index of blocks[0] within the
+// block list, used for the idx column.
+func insertBlocksBatch(tx *txPreparedStmts, blocklistHash []byte, blocks []protocol.BlockInfo, startIdx int) error {
+	var sb strings.Builder
+	sb.WriteString("INSERT OR IGNORE INTO blocks (hash, blocklist_hash, idx, offset, size) VALUES ")
+	args := make([]any, 0, len(blocks)*5)
+	for i, b := range blocks {
+		if i > 0 {
+			sb.WriteString(", ")
 		}
+		sb.WriteString("(?, ?, ?, ?, ?)")
+		args = append(args, b.Hash, blocklistHash, startIdx+i, b.Offset, b.Size)
+	}
+	//nolint:sqlclosecheck
+	stmt, err := tx.Preparex(sb.String())
+	if err != nil {
+		return wrap(err, "prepare insert blocks")
+	}
+	if _, err := stmt.Exec(args...); err != nil {
+		return wrap(err)
 	}
 	return nil
 }

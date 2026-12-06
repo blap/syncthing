@@ -948,7 +948,9 @@ func (m *model) folderCompletion(device protocol.DeviceID, folder string) (Folde
 	}
 	comp := newFolderCompletion(glob, need, seq, state)
 
-	l.Debugf("%v Completion(%s, %q): %v", m, device, folder, comp.Map())
+	if l.ShouldDebug("model") {
+		l.Debugf("%v Completion(%s, %q): %v", m, device, folder, comp.Map())
+	}
 	return comp, nil
 }
 
@@ -1174,7 +1176,9 @@ func (m *model) handleIndex(conn protocol.Connection, folder string, fs []protoc
 	}
 
 	deviceID := conn.DeviceID()
-	l.Debugf("%v (in): %s / %q: %d files", op, deviceID, folder, len(fs))
+	if l.ShouldDebug("model") {
+		l.Debugf("%v (in): %s / %q: %d files", op, deviceID, folder, len(fs))
+	}
 
 	if cfg, ok := m.cfg.Folder(folder); !ok || !cfg.SharedWith(deviceID) {
 		slog.Warn(`Operation for unexpected folder ID; ensure that the folder exists and that this device is selected under "Share With" in the folder configuration.`, slog.String("operation", op), cfg.LogAttr(), deviceID.LogAttr())

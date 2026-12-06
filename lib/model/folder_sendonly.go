@@ -56,7 +56,9 @@ func (f *sendOnlyFolder) pull(ctx context.Context) (bool, error) {
 		if f.ignores.Match(file.FileName()).IsIgnored() {
 			file.SetIgnored()
 			batch.Append(file)
-			l.Debugln(f, "Handling ignored file", file)
+			if l.ShouldDebug("model") {
+				l.Debugln(f, "Handling ignored file", file)
+			}
 			continue
 		}
 
@@ -82,7 +84,9 @@ func (f *sendOnlyFolder) pull(ctx context.Context) (bool, error) {
 		}
 
 		batch.Append(file)
-		l.Debugln(f, "Merging versions of identical file", file)
+		if l.ShouldDebug("model") {
+			l.Debugln(f, "Merging versions of identical file", file)
+		}
 	}
 
 	batch.Flush()

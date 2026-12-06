@@ -137,18 +137,21 @@ func (t *deviceDownloadState) Update(folder string, updates []protocol.FileDownl
 	if t == nil {
 		return
 	}
-	t.mut.RLock()
+	// A single write lock for the check-or-create: with a read lock
+	// first, two goroutines creating the same folder concurrently
+	// would each build their own state, and the second store would
+	// orphan the first one's updates (a logical race -race cannot
+	// catch). The lock is released before f.Update: the folder
+	// state's own mutex serializes the rest.
+	t.mut.Lock()
 	f, ok := t.folders[folder]
-	t.mut.RUnlock()
-
 	if !ok {
 		f = &deviceFolderDownloadState{
 			files: make(map[string]deviceFolderFileDownloadState),
 		}
-		t.mut.Lock()
 		t.folders[folder] = f
-		t.mut.Unlock()
 	}
+	t.mut.Unlock()
 
 	f.Update(updates)
 }

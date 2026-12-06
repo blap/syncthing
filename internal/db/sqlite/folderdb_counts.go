@@ -7,6 +7,9 @@
 package sqlite
 
 import (
+	"database/sql"
+	"errors"
+
 	"github.com/syncthing/syncthing/internal/db"
 	"github.com/syncthing/syncthing/lib/protocol"
 )
@@ -78,27 +81,34 @@ func (s *folderDB) needSizeLocal() (db.Counts, error) {
 
 func (s *folderDB) needSizeRemote(device protocol.DeviceID) (db.Counts, error) {
 	var res []countsRow
-	// See neededGlobalFilesRemote for commentary as that is the same query without summing
+	// See neededGlobalFilesRemote for commentary as that is the same query without summing.
+	// The remote file is probed by device_idx directly (an int),
+	// looked up once here from the devices table, instead of joining
+	// devices per probe to compare the device_id string. The lookup
+	// is a plain read through the cached statement: deviceIdxLocked
+	// would write (INSERT ... ON CONFLICT) on a read path. An
+	// unknown device yields no rows, which maps to deviceIdx -1;
+	// no idx is ever -1, so the probes simply never match.
+	var deviceIdx int64 = -1
+	if err := s.stmt(`
+		SELECT idx FROM devices WHERE device_id = ?
+	`).Get(&deviceIdx, device.String()); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return db.Counts{}, wrap(err)
+	}
 	if err := s.stmt(`
 		SELECT g.type, count(*) as count, sum(g.size) as size, g.local_flags, g.deleted FROM files g
-		WHERE g.local_flags & {{.FlagLocalGlobal}} != 0 AND NOT g.deleted AND g.local_flags & {{.LocalInvalidFlags}} = 0 AND NOT EXISTS (
-			SELECT 1 FROM FILES f
-			INNER JOIN devices d ON d.idx = f.device_idx
-			WHERE f.name_idx = g.name_idx AND f.version_idx = g.version_idx AND d.device_id = ?
+		WHERE g.local_flags & {{.FlagLocalGlobal}} != 0 AND g.local_flags & {{.LocalInvalidFlags}} = 0 AND (
+			(NOT g.deleted AND NOT EXISTS (
+				SELECT 1 FROM FILES f
+				WHERE f.name_idx = g.name_idx AND f.version_idx = g.version_idx AND f.device_idx = ?
+			)) OR (g.deleted AND EXISTS (
+				SELECT 1 FROM FILES f
+				WHERE f.name_idx = g.name_idx AND f.device_idx = ? AND NOT f.deleted AND f.local_flags & {{.LocalInvalidFlags}} = 0
+			))
 		)
 		GROUP BY g.type, g.local_flags, g.deleted
-
-		UNION ALL
-
-		SELECT g.type, count(*) as count, sum(g.size) as size, g.local_flags, g.deleted FROM files g
-		WHERE g.local_flags & {{.FlagLocalGlobal}} != 0 AND g.deleted AND g.local_flags & {{.LocalInvalidFlags}} = 0 AND EXISTS (
-			SELECT 1 FROM FILES f
-			INNER JOIN devices d ON d.idx = f.device_idx
-			WHERE f.name_idx = g.name_idx AND d.device_id = ? AND NOT f.deleted AND f.local_flags & {{.LocalInvalidFlags}} = 0
-		)
-		GROUP BY g.type, g.local_flags, g.deleted
-	`).Select(&res, device.String(),
-		device.String()); err != nil {
+	`).Select(&res, deviceIdx,
+		deviceIdx); err != nil {
 		return db.Counts{}, wrap(err)
 	}
 

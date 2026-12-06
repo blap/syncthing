@@ -20,13 +20,17 @@ func (f *sendReceiveFolder) syncOwnership(file *protocol.FileInfo, path string) 
 		return nil
 	}
 
-	l.Debugf("Owner name for %s is %s (group=%v)", path, file.Platform.Windows.OwnerName, file.Platform.Windows.OwnerIsGroup)
+	if l.ShouldDebug("model") {
+		l.Debugf("Owner name for %s is %s (group=%v)", path, file.Platform.Windows.OwnerName, file.Platform.Windows.OwnerIsGroup)
+	}
 	usid, gsid, err := lookupUserAndGroup(file.Platform.Windows.OwnerName, file.Platform.Windows.OwnerIsGroup)
 	if err != nil {
 		return err
 	}
 
-	l.Debugf("Owner for %s resolved to uid=%q gid=%q", path, usid, gsid)
+	if l.ShouldDebug("model") {
+		l.Debugf("Owner for %s resolved to uid=%q gid=%q", path, usid, gsid)
+	}
 	return f.mtimefs.Lchown(path, usid, gsid)
 }
 

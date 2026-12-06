@@ -334,14 +334,18 @@ loop:
 		}
 
 		if f.IgnoreDelete && file.IsDeleted() {
-			f.sl.DebugContext(ctx, "Ignoring file deletion per config", slogutil.FilePath(file.FileName()))
+			if l.ShouldDebug("model") {
+				f.sl.DebugContext(ctx, "Ignoring file deletion per config", slogutil.FilePath(file.FileName()))
+			}
 			continue
 		}
 
 		switch {
 		case f.ignores.Match(file.Name).IsIgnored():
 			file.SetIgnored()
-			f.sl.DebugContext(ctx, "Handling ignored file", file.LogAttr())
+			if l.ShouldDebug("model") {
+				f.sl.DebugContext(ctx, "Handling ignored file", file.LogAttr())
+			}
 			dbUpdateChan <- dbUpdateJob{file, dbUpdateInvalidate}
 
 		case build.IsWindows && fs.WindowsInvalidFilename(file.Name) != nil:
@@ -405,17 +409,23 @@ loop:
 				break
 			}
 			file.SetUnsupported()
-			f.sl.DebugContext(ctx, "Invalidating unsupported symlink", slogutil.FilePath(file.Name))
+			if l.ShouldDebug("model") {
+				f.sl.DebugContext(ctx, "Invalidating unsupported symlink", slogutil.FilePath(file.Name))
+			}
 			dbUpdateChan <- dbUpdateJob{file, dbUpdateInvalidate}
 
 		case file.IsDirectory() && !file.IsSymlink():
-			f.sl.DebugContext(ctx, "Handling directory", slogutil.FilePath(file.Name))
+			if l.ShouldDebug("model") {
+				f.sl.DebugContext(ctx, "Handling directory", slogutil.FilePath(file.Name))
+			}
 			if f.checkParent(file.Name, scanChan) {
 				f.handleDir(file, dbUpdateChan, scanChan)
 			}
 
 		case file.IsSymlink():
-			f.sl.DebugContext(ctx, "Handling symlink", slogutil.FilePath(file.Name))
+			if l.ShouldDebug("model") {
+				f.sl.DebugContext(ctx, "Handling symlink", slogutil.FilePath(file.Name))
+			}
 			if f.checkParent(file.Name, scanChan) {
 				f.handleSymlink(file, dbUpdateChan, scanChan)
 			}
@@ -477,7 +487,9 @@ nextFile:
 			// map.
 			desired := fileDeletions[candidate.Name]
 			if err := f.renameFile(candidate, desired, fi, dbUpdateChan, scanChan); err != nil {
-				f.sl.DebugContext(ctx, "Rename shortcut failed", slogutil.FilePath(fi.Name), slogutil.Error(err))
+				if l.ShouldDebug("model") {
+					f.sl.DebugContext(ctx, "Rename shortcut failed", slogutil.FilePath(fi.Name), slogutil.Error(err))
+				}
 				// Failed to rename, try next one.
 				continue
 			}
@@ -544,7 +556,9 @@ func (f *sendReceiveFolder) processDeletions(ctx context.Context, fileDeletions 
 		}
 
 		dir := dirDeletions[len(dirDeletions)-i-1]
-		f.sl.DebugContext(ctx, "Deleting directory", slogutil.FilePath(dir.Name))
+		if l.ShouldDebug("model") {
+			f.sl.DebugContext(ctx, "Deleting directory", slogutil.FilePath(dir.Name))
+		}
 		f.deleteDir(dir, dbUpdateChan, scanChan)
 	}
 }
@@ -578,10 +592,12 @@ func (f *sendReceiveFolder) handleDir(file protocol.FileInfo, dbUpdateChan chan<
 		mode = 0o777
 	}
 
-	f.sl.Debug("Need dir", "file", file, "cur", slogutil.Expensive(func() any {
-		curFile, _, _ := f.model.sdb.GetDeviceFile(f.folderID, protocol.LocalDeviceID, file.Name)
-		return curFile
-	}))
+	if l.ShouldDebug("model") {
+		f.sl.Debug("Need dir", "file", file, "cur", slogutil.Expensive(func() any {
+			curFile, _, _ := f.model.sdb.GetDeviceFile(f.folderID, protocol.LocalDeviceID, file.Name)
+			return curFile
+		}))
+	}
 	info, err := f.mtimefs.Lstat(file.Name)
 	switch {
 	// There is already something under that name, we need to handle that.
@@ -704,7 +720,9 @@ func (f *sendReceiveFolder) checkParent(file string, scanChan chan<- string) boo
 	// Encrypted files have made-up filenames with two synthetic parent
 	// directories which don't have any meaning. Create those if necessary.
 	if _, err := f.mtimefs.Lstat(parent); !fs.IsNotExist(err) {
-		f.sl.Debug("Parent directory exists", slogutil.FilePath(file))
+		if l.ShouldDebug("model") {
+			f.sl.Debug("Parent directory exists", slogutil.FilePath(file))
+		}
 		return true
 	}
 	f.sl.Debug("Creating parent directory", slogutil.FilePath(file))
@@ -774,10 +792,12 @@ func (f *sendReceiveFolder) handleSymlink(file protocol.FileInfo, dbUpdateChan c
 		})
 	}()
 
-	f.sl.Debug("Need symlink", slogutil.FilePath(file.Name), slog.Any("cur", slogutil.Expensive(func() any {
-		curFile, _, _ := f.model.sdb.GetDeviceFile(f.folderID, protocol.LocalDeviceID, file.Name)
-		return curFile
-	})))
+	if l.ShouldDebug("model") {
+		f.sl.Debug("Need symlink", slogutil.FilePath(file.Name), slog.Any("cur", slogutil.Expensive(func() any {
+			curFile, _, _ := f.model.sdb.GetDeviceFile(f.folderID, protocol.LocalDeviceID, file.Name)
+			return curFile
+		})))
+	}
 
 	if len(file.SymlinkTarget) == 0 {
 		// Index entry from a Syncthing predating the support for including
@@ -904,7 +924,9 @@ func (f *sendReceiveFolder) deleteFileWithCurrent(file, cur protocol.FileInfo, h
 	// care not declare another err.
 	var err error
 
-	f.sl.Debug("Deleting file or symlink", slogutil.FilePath(file.Name))
+	if l.ShouldDebug("model") {
+		f.sl.Debug("Deleting file or symlink", slogutil.FilePath(file.Name))
+	}
 
 	f.evLogger.Log(events.ItemStarted, map[string]string{
 		"folder": f.folderID,
@@ -1025,7 +1047,9 @@ func (f *sendReceiveFolder) renameFile(cur, source, target protocol.FileInfo, db
 		})
 	}()
 
-	f.sl.Debug("Taking rename shortcut", "from", source.Name, "to", target.Name)
+	if l.ShouldDebug("model") {
+		f.sl.Debug("Taking rename shortcut", "from", source.Name, "to", target.Name)
+	}
 
 	// Check that source is compatible with what we have in the DB
 	if err = f.checkToBeDeleted(source, cur, true, scanChan); err != nil {
@@ -1177,7 +1201,16 @@ func (f *sendReceiveFolder) handleFile(ctx context.Context, file protocol.FileIn
 
 	populateOffsets(file.Blocks)
 
-	blocks := append([]protocol.BlockInfo{}, file.Blocks...)
+	// Pass file.Blocks on directly, without copying it: reuseBlocks
+	// and the block pull reorderer below never mutate their input
+	// unless they have to (reuseBlocks allocates a filtered copy only
+	// when it finds a reusable block; the reorderers copy before
+	// mutating, or return the input unchanged when the order is
+	// already the identity). file.Blocks must stay in order: it is
+	// kept in sharedPullerState.file and written to the database,
+	// where the next pull relies on positional comparison (blockDiff
+	// / BlocksEqual).
+	blocks := file.Blocks
 	reused := make([]int, 0, len(file.Blocks))
 
 	if f.Type != config.FolderTypeReceiveEncrypted {
@@ -1205,7 +1238,9 @@ func (f *sendReceiveFolder) handleFile(ctx context.Context, file protocol.FileIn
 
 	s := newSharedPullerState(file, f.mtimefs, f.folderID, tempName, blocks, reused, f.IgnorePerms || file.NoPermissions, hasCurFile, curFile, !f.DisableSparseFiles, !f.DisableFsync)
 
-	f.sl.DebugContext(ctx, "Handling file", slogutil.FilePath(file.Name), "blocksToCopy", len(blocks), "reused", len(reused))
+	if l.ShouldDebug("model") {
+		f.sl.DebugContext(ctx, "Handling file", slogutil.FilePath(file.Name), "blocksToCopy", len(blocks), "reused", len(reused))
+	}
 
 	cs := copyBlocksState{
 		sharedPullerState: s,
@@ -1240,16 +1275,28 @@ func (f *sendReceiveFolder) reuseBlocks(ctx context.Context, blocks []protocol.B
 	// hash also occurs at a different offset, when the file has
 	// repeated block content, leaving stale bytes in the finished
 	// file.)
-	blocks = blocks[:0]
+	//
+	// Only allocate a filtered copy once the first reusable block is
+	// found, copying the prefix kept so far into it; if no block is
+	// reused the input is returned unchanged. The input must not be
+	// filtered in place: the caller passes file.Blocks, which has to
+	// stay in its original order for the database.
+	var out []protocol.BlockInfo
 	for i, block := range file.Blocks {
 		if i < len(tempBlocks) && bytes.Equal(tempBlocks[i].Hash, block.Hash) {
+			if out == nil {
+				out = make([]protocol.BlockInfo, i, len(blocks))
+				copy(out, blocks[:i])
+			}
 			reused = append(reused, i)
-		} else {
-			blocks = append(blocks, block)
+		} else if out != nil {
+			out = append(out, block)
 		}
 	}
-
-	return blocks, reused
+	if out == nil {
+		return blocks, reused
+	}
+	return out, reused
 }
 
 // blockDiff returns lists of common and missing (to transform src into tgt)
@@ -1294,7 +1341,9 @@ func populateOffsets(blocks []protocol.BlockInfo) {
 // shortcutFile sets file metadata, when that's the only thing that has
 // changed.
 func (f *sendReceiveFolder) shortcutFile(file, curFile protocol.FileInfo, dbUpdateChan chan<- dbUpdateJob, scanChan chan<- string) {
-	f.sl.Debug("Taking metadata shortcut", slogutil.FilePath(file.Name))
+	if l.ShouldDebug("model") {
+		f.sl.Debug("Taking metadata shortcut", slogutil.FilePath(file.Name))
+	}
 
 	f.evLogger.Log(events.ItemStarted, map[string]string{
 		"folder": f.folderID,
@@ -1513,7 +1562,9 @@ func (f *sendReceiveFolder) copyBlockFromFolder(ctx context.Context, folderID st
 	if err := errFn(); err != nil {
 		// We just ignore this and continue pulling instead (though there's
 		// a good chance that will fail too, if the DB is unhealthy).
-		f.sl.DebugContext(ctx, "Failed to get block information from database", "blockHash", block.Hash, slogutil.FilePath(state.file.Name), slogutil.Error(err))
+		if l.ShouldDebug("model") {
+			f.sl.DebugContext(ctx, "Failed to get block information from database", "blockHash", block.Hash, slogutil.FilePath(state.file.Name), slogutil.Error(err))
+		}
 	}
 
 	return false
@@ -1524,14 +1575,18 @@ func (f *sendReceiveFolder) copyBlockFromFolder(ctx context.Context, folderID st
 func (f *sendReceiveFolder) copyBlockFromFile(ctx context.Context, srcName string, srcOffset int64, state copyBlocksState, ffs fs.Filesystem, block protocol.BlockInfo, buf []byte) bool {
 	fd, err := ffs.Open(srcName)
 	if err != nil {
-		f.sl.DebugContext(ctx, "Failed to open source file for block copy", slogutil.FilePath(srcName), "blockHash", block.Hash, slogutil.Error(err))
+		if l.ShouldDebug("model") {
+			f.sl.DebugContext(ctx, "Failed to open source file for block copy", slogutil.FilePath(srcName), "blockHash", block.Hash, slogutil.Error(err))
+		}
 		return false
 	}
 	defer fd.Close()
 
 	_, err = fd.ReadAt(buf, srcOffset)
 	if err != nil {
-		f.sl.DebugContext(ctx, "Failed to read block from file", slogutil.FilePath(srcName), "blockHash", block.Hash, slogutil.Error(err))
+		if l.ShouldDebug("model") {
+			f.sl.DebugContext(ctx, "Failed to read block from file", slogutil.FilePath(srcName), "blockHash", block.Hash, slogutil.Error(err))
+		}
 		return false
 	}
 
@@ -1540,7 +1595,9 @@ func (f *sendReceiveFolder) copyBlockFromFile(ctx context.Context, srcName strin
 	// trust. (The other side can and will verify.)
 	if f.Type != config.FolderTypeReceiveEncrypted {
 		if err := f.verifyBuffer(buf, block); err != nil {
-			f.sl.DebugContext(ctx, "Failed to verify block buffer", slogutil.Error(err))
+			if l.ShouldDebug("model") {
+				f.sl.DebugContext(ctx, "Failed to verify block buffer", slogutil.Error(err))
+			}
 			return false
 		}
 	}
@@ -1746,7 +1803,9 @@ loop:
 		buf, lastError = f.model.RequestGlobal(ctx, selected.ID, f.folderID, state.file.Name, blockNo, state.block.Offset, state.block.Size, state.block.Hash, selected.FromTemporary)
 		activity.done(selected)
 		if lastError != nil {
-			f.sl.DebugContext(ctx, "Block request returned error", slogutil.FilePath(state.file.Name), "offset", state.block.Offset, "size", state.block.Size, "device", selected.ID.Short(), slogutil.Error(lastError))
+			if l.ShouldDebug("model") {
+				f.sl.DebugContext(ctx, "Block request returned error", slogutil.FilePath(state.file.Name), "offset", state.block.Offset, "size", state.block.Size, "device", selected.ID.Short(), slogutil.Error(lastError))
+			}
 			continue
 		}
 
@@ -1759,7 +1818,9 @@ loop:
 			lastError = f.verifyBuffer(buf, state.block)
 		}
 		if lastError != nil {
-			f.sl.DebugContext(ctx, "Block hash mismatch", slogutil.FilePath(state.file.Name), "offset", state.block.Offset, "size", state.block.Size)
+			if l.ShouldDebug("model") {
+				f.sl.DebugContext(ctx, "Block hash mismatch", slogutil.FilePath(state.file.Name), "offset", state.block.Offset, "size", state.block.Size)
+			}
 			continue
 		}
 
@@ -1832,7 +1893,9 @@ func (f *sendReceiveFolder) performFinish(file, curFile protocol.FileInfo, hasCu
 func (f *sendReceiveFolder) finisherRoutine(ctx context.Context, in <-chan *sharedPullerState, dbUpdateChan chan<- dbUpdateJob, scanChan chan<- string) {
 	for state := range in {
 		if closed, err := state.finalClose(); closed {
-			f.sl.DebugContext(ctx, "Closing temp file", slogutil.FilePath(state.file.Name))
+			if l.ShouldDebug("model") {
+				f.sl.DebugContext(ctx, "Closing temp file", slogutil.FilePath(state.file.Name))
+			}
 
 			f.queue.Done(state.file.Name)
 

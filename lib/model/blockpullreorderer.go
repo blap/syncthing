@@ -40,6 +40,9 @@ func (inOrderBlockPullReorderer) Reorder(blocks []protocol.BlockInfo) []protocol
 type randomOrderBlockPullReorderer struct{}
 
 func (randomOrderBlockPullReorderer) Reorder(blocks []protocol.BlockInfo) []protocol.BlockInfo {
+	// Copy before shuffling: the caller keeps the input in its
+	// original order (handleFile passes file.Blocks).
+	blocks = append([]protocol.BlockInfo{}, blocks...)
 	rand.Shuffle(blocks)
 	return blocks
 }
@@ -91,16 +94,38 @@ func (p *standardBlockPullReorderer) Reorder(blocks []protocol.BlockInfo) []prot
 
 	p.shuffle(indexes)
 
-	// Reorder the chunks in place, with our own chunk first followed by
-	// the remaining chunks in the shuffled order. The chunks are
-	// contiguous ranges of blocks, so each chunk is rotated into place in
-	// turn, shifting the not yet placed chunks out of the way. This avoids
-	// allocating a second copy of the whole block list.
+	// Reorder the chunks, with our own chunk first followed by the
+	// remaining chunks in the shuffled order.
 	order := make([]int, 0, len(chunks))
 	if p.myIndex < len(chunks) {
 		order = append(order, p.myIndex)
 	}
 	order = append(order, indexes...)
+
+	// If the permutation is the identity the blocks are already in
+	// the desired order: return the input unchanged. Otherwise copy
+	// before rotating, as the rotations below mutate the slice in
+	// place and the caller keeps the input in its original order
+	// (handleFile passes file.Blocks).
+	identity := true
+	for i, idx := range order {
+		if idx != i {
+			identity = false
+			break
+		}
+	}
+	if identity {
+		return blocks
+	}
+	blocks = append([]protocol.BlockInfo{}, blocks...)
+	// Re-slice the chunks onto the copy: chunk boundaries depend only
+	// on lengths, which did not change, so no new slice is needed.
+	off := 0
+	for i := range chunks {
+		n := len(chunks[i])
+		chunks[i] = blocks[off : off+n]
+		off += n
+	}
 
 	// Current start offset of each chunk in blocks. Chunk lengths never
 	// change, only their positions do.

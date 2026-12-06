@@ -79,7 +79,15 @@ func (b *FileInfoBatch) Flush() error {
 }
 
 func (b *FileInfoBatch) Reset() {
-	b.infos = nil
+	// Reuse the backing array instead of dropping it: the slice is
+	// allocated once (cap MaxBatchSizeFiles) and refilled by Append.
+	// This is safe because no flush function retains the slice beyond
+	// the call: sendIndexBatch converts it to wire format synchronously
+	// (Index.toWire), and every other flush function passes it to a
+	// synchronous db.Update (via updateLocals) and only reads file
+	// names for events. Reset is only called by Flush, after the
+	// flush function has returned.
+	b.infos = b.infos[:0]
 	b.error = nil
 	b.nblocks = 0
 }

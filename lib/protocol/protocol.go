@@ -445,12 +445,19 @@ func (c *rawConnection) dispatcherLoop() (err error) {
 
 		metricDeviceRecvMessages.WithLabelValues(c.idString).Inc()
 
-		msgContext, err := messageContext(msg)
-		if err != nil {
-			return fmt.Errorf("protocol error: %w", err)
+		var err error
+		// messageContext is only needed for the debug log below and for
+		// the error paths; computing it eagerly costs 2-3 allocations
+		// per message, so it stays lazy behind a closure that is only
+		// called on those paths. The error branch of messageContext
+		// (unknown message type) is unreachable here, as readerLoop
+		// discards unknown types before they reach the inbox.
+		msgContext := func() string {
+			s, _ := messageContext(msg)
+			return s
 		}
 		if l.ShouldDebug("protocol") {
-			l.Debugf("handle %v message", msgContext)
+			l.Debugf("handle %v message", msgContext())
 		}
 
 		switch msg := msg.(type) {
@@ -462,7 +469,7 @@ func (c *rawConnection) dispatcherLoop() (err error) {
 			return fmt.Errorf("closed by remote: %v", msg.Reason)
 		default:
 			if state != stateReady {
-				return newProtocolError(fmt.Errorf("invalid state %d", state), msgContext)
+				return newProtocolError(fmt.Errorf("invalid state %d", state), msgContext())
 			}
 		}
 
@@ -473,32 +480,32 @@ func (c *rawConnection) dispatcherLoop() (err error) {
 		case *bep.Index:
 			idx := indexFromWire(msg)
 			if err := checkIndexConsistency(idx.Files); err != nil {
-				return newProtocolError(err, msgContext)
+				return newProtocolError(err, msgContext())
 			}
 			err = c.handleIndex(idx)
 
 		case *bep.IndexUpdate:
 			idxUp := indexUpdateFromWire(msg)
 			if err := checkIndexConsistency(idxUp.Files); err != nil {
-				return newProtocolError(err, msgContext)
+				return newProtocolError(err, msgContext())
 			}
 			err = c.handleIndexUpdate(idxUp)
 
 		case *bep.Request:
 			if err := checkFilename(msg.Name); err != nil {
-				return newProtocolError(err, msgContext)
+				return newProtocolError(err, msgContext())
 			}
 			if msg.Size < 0 {
-				return newProtocolError(fmt.Errorf("request size %d too small", msg.Size), msgContext)
+				return newProtocolError(fmt.Errorf("request size %d too small", msg.Size), msgContext())
 			}
 			if msg.Size > MaxRequestSize {
-				return newProtocolError(fmt.Errorf("request size %d exceeds maximum allowed", msg.Size), msgContext)
+				return newProtocolError(fmt.Errorf("request size %d exceeds maximum allowed", msg.Size), msgContext())
 			}
 			if len(msg.Hash) == 0 {
 				// Syncthing versions older than v1.28.1 omit the hash in
 				// encrypted requests from trusted devices (a rare config)
 				// and will run into this.
-				return newProtocolError(errors.New("request missing block hash"), msgContext)
+				return newProtocolError(errors.New("request missing block hash"), msgContext())
 			}
 			go c.handleRequest(requestFromWire(msg))
 
@@ -509,7 +516,7 @@ func (c *rawConnection) dispatcherLoop() (err error) {
 			err = c.model.DownloadProgress(downloadProgressFromWire(msg))
 		}
 		if err != nil {
-			return newHandleError(err, msgContext)
+			return newHandleError(err, msgContext())
 		}
 	}
 }
@@ -532,8 +539,25 @@ func (c *rawConnection) readMessageAfterHeader(hdr *bep.Header, fourByteBuf []by
 	msgLen := int32(binary.BigEndian.Uint32(fourByteBuf))
 	if msgLen < 0 {
 		return nil, fmt.Errorf("negative message length %d", msgLen)
-	} else if msgLen > MaxMessageLen {
-		return nil, fmt.Errorf("message length %d exceeds maximum %d", msgLen, MaxMessageLen)
+	}
+	// Per-type caps on the message length. The type is already known
+	// from the header, and legitimate messages of some types have a
+	// much smaller bound than MaxMessageLen: a response carries at
+	// most one request's worth of data (MaxRequestSize, plus room for
+	// protobuf overhead), and requests, pings and closes are small.
+	// Without a cap, a peer claiming a huge length forces a
+	// BufferPool.Get of that size before the read fails. Index,
+	// IndexUpdate, ClusterConfig and DownloadProgress keep
+	// MaxMessageLen, as no smaller bound is demonstrable for them.
+	msgLenCap := MaxMessageLen
+	switch hdr.Type {
+	case bep.MessageType_MESSAGE_TYPE_RESPONSE:
+		msgLenCap = MaxRequestSize + 1<<MiB
+	case bep.MessageType_MESSAGE_TYPE_REQUEST, bep.MessageType_MESSAGE_TYPE_PING, bep.MessageType_MESSAGE_TYPE_CLOSE:
+		msgLenCap = 1 << MiB
+	}
+	if int(msgLen) > msgLenCap {
+		return nil, fmt.Errorf("message length %d exceeds maximum %d", msgLen, msgLenCap)
 	}
 
 	// Then comes the message
@@ -557,6 +581,14 @@ func (c *rawConnection) readMessageAfterHeader(hdr *bep.Header, fourByteBuf []by
 		// Nothing
 
 	case bep.MessageCompression_MESSAGE_COMPRESSION_LZ4:
+		// The decompressed size is the first 4 bytes of the payload;
+		// apply the same per-type cap before lz4Decompress allocates
+		// a buffer of that size.
+		if len(buf) >= 4 {
+			if decompLen := binary.BigEndian.Uint32(buf); int(decompLen) > msgLenCap {
+				return nil, fmt.Errorf("decompressed message len %d exceeds maximum %d", decompLen, msgLenCap)
+			}
+		}
 		decomp, err := lz4Decompress(buf)
 		if err != nil {
 			return nil, fmt.Errorf("decompressing message: %w", err)
@@ -715,10 +747,19 @@ func checkFileInfoConsistency(f FileInfo) error {
 	// size reaches BufferPool.Get in the puller and panics there, and a
 	// negative offset is never a valid position in a file. Zero is
 	// legitimate for both (an empty file has a single zero-size block
-	// at offset zero).
+	// at offset zero). Block sizes are also capped: a legitimate block
+	// is at most MaxBlockSize, plus blockOverhead for encrypted folders
+	// (encryption.go constructs fake blocks of b.Size + blockOverhead
+	// with b.Size <= MaxBlockSize). Anything larger is not a real
+	// block; the puller would allocate the full size up front in
+	// BufferPool.Get before any hash lookup, so an absurd size lets a
+	// peer force a multi-gigabyte transient allocation per block.
 	for _, b := range f.Blocks {
 		if b.Size < 0 || b.Offset < 0 {
 			return fmt.Errorf("block has negative size %d or offset %d", b.Size, b.Offset)
+		}
+		if b.Size > MaxBlockSize+blockOverhead {
+			return fmt.Errorf("block size %d exceeds maximum %d", b.Size, MaxBlockSize+blockOverhead)
 		}
 	}
 	return nil
@@ -857,8 +898,8 @@ func (c *rawConnection) writerLoop() {
 }
 
 func (c *rawConnection) writeMessage(msg proto.Message) error {
-	msgContext, _ := messageContext(msg)
 	if l.ShouldDebug("protocol") {
+		msgContext, _ := messageContext(msg)
 		l.Debugf("Writing %v", msgContext)
 	}
 
@@ -1003,12 +1044,19 @@ func (c *rawConnection) writeMessage(msg proto.Message) error {
 	} else {
 		size = proto.Size(msg)
 	}
-	hdr := &bep.Header{
-		Type: typeOf(msg),
-	}
-	hdrSize := proto.Size(hdr)
-	if hdrSize > 1<<16-1 {
-		panic("impossibly large header")
+	// Manual header encoding, instead of proto.Size + MarshalTo of a
+	// bep.Header. proto3 omits scalar fields holding their zero value,
+	// so a ClusterConfig (Type 0) without compression has a zero-byte
+	// header; the header is 2 bytes when Type is set and 4 when both
+	// Type and Compression are set (compression is always NONE here).
+	// Must stay in sync with bep.Header in proto/bep/bep.proto.
+	msgType := typeOf(msg)
+	var hdrBuf [4]byte
+	hdrSize := 0
+	if msgType != 0 {
+		hdrBuf[hdrSize] = 0x08
+		hdrBuf[hdrSize+1] = byte(msgType)
+		hdrSize += 2
 	}
 
 	overhead := 2 + hdrSize + 4
@@ -1050,9 +1098,7 @@ func (c *rawConnection) writeMessage(msg proto.Message) error {
 	// Header length
 	binary.BigEndian.PutUint16(buf, uint16(hdrSize))
 	// Header
-	if _, err := protoutil.MarshalTo(buf[2:], hdr); err != nil {
-		return fmt.Errorf("marshalling header: %w", err)
-	}
+	copy(buf[2:], hdrBuf[:hdrSize])
 	// Message length
 	binary.BigEndian.PutUint32(buf[2+hdrSize:], uint32(size))
 
@@ -1072,14 +1118,20 @@ func (c *rawConnection) writeMessage(msg proto.Message) error {
 // The first return value indicates whether compression succeeded.
 // If not, the caller should retry without compression.
 func (c *rawConnection) writeCompressedMessage(msg proto.Message, marshaled []byte) (ok bool, err error) {
-	hdr := &bep.Header{
-		Type:        typeOf(msg),
-		Compression: bep.MessageCompression_MESSAGE_COMPRESSION_LZ4,
+	// Manual header encoding, as in writeMessage: field 1 is the
+	// message type (omitted when zero, i.e. ClusterConfig), field 2 is
+	// the compression, always LZ4 here.
+	msgType := typeOf(msg)
+	var hdrBuf [4]byte
+	hdrSize := 0
+	if msgType != 0 {
+		hdrBuf[hdrSize] = 0x08
+		hdrBuf[hdrSize+1] = byte(msgType)
+		hdrSize += 2
 	}
-	hdrSize := proto.Size(hdr)
-	if hdrSize > 1<<16-1 {
-		panic("impossibly large header")
-	}
+	hdrBuf[hdrSize] = 0x10
+	hdrBuf[hdrSize+1] = byte(bep.MessageCompression_MESSAGE_COMPRESSION_LZ4)
+	hdrSize += 2
 
 	cOverhead := 2 + hdrSize + 4
 
@@ -1104,9 +1156,7 @@ func (c *rawConnection) writeCompressedMessage(msg proto.Message, marshaled []by
 	// Header length
 	binary.BigEndian.PutUint16(buf, uint16(hdrSize))
 	// Header
-	if _, err := protoutil.MarshalTo(buf[2:], hdr); err != nil {
-		return true, fmt.Errorf("marshalling header: %w", err)
-	}
+	copy(buf[2:], hdrBuf[:hdrSize])
 	// Message length
 	binary.BigEndian.PutUint32(buf[2+hdrSize:], uint32(compressedSize))
 

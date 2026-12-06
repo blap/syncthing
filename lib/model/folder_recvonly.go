@@ -107,7 +107,9 @@ func (f *receiveOnlyFolder) revert(ctx context.Context) error {
 			return err
 		case !ok:
 			msg := "Unexpectedly missing global file that we have locally"
-			l.Debugf("%v revert: %v: %v", f, msg, fi.Name)
+			if l.ShouldDebug("model") {
+				l.Debugf("%v revert: %v: %v", f, msg, fi.Name)
+			}
 			f.evLogger.Log(events.Failure, msg)
 			continue
 		case gf.IsReceiveOnlyChanged():
@@ -118,7 +120,9 @@ func (f *receiveOnlyFolder) revert(ctx context.Context) error {
 				fi.Version = protocol.Vector{} // if this file ever resurfaces anywhere we want our delete to be strictly older
 				break
 			}
-			l.Debugf("Revert: deleting %s: %v\n", fi.Name, err)
+			if l.ShouldDebug("model") {
+				l.Debugf("Revert: deleting %s: %v\n", fi.Name, err)
+			}
 			handled, err := delQueue.handle(fi)
 			if err != nil {
 				continue

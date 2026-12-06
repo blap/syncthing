@@ -108,6 +108,7 @@ type service struct {
 	suture.Service
 
 	id                   protocol.DeviceID
+	idStr                string // cached id.String(); the device ID never changes at runtime
 	cfg                  config.Wrapper
 	statics              *staticsServer
 	model                model.Model
@@ -146,6 +147,7 @@ type Service interface {
 func New(id protocol.DeviceID, cfg config.Wrapper, assetDir, tlsDefaultCommonName string, m model.Model, defaultSub, diskSub events.BufferedSubscription, evLogger events.Logger, discoverer discover.Manager, connectionsService connections.Service, urService *ur.Service, fss model.FolderSummaryService, errors, systemLog slogutil.Recorder, noUpgrade bool, miscDB *db.Typed) Service {
 	return &service{
 		id:      id,
+		idStr:   id.String(),
 		cfg:     cfg,
 		statics: newStaticsServer(cfg.GUI().Theme, assetDir),
 		model:   m,
@@ -657,9 +659,10 @@ func noCacheMiddleware(h http.Handler) http.Handler {
 }
 
 func withDetailsMiddleware(id protocol.DeviceID, h http.Handler) http.Handler {
+	idStr := id.String()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Syncthing-Version", build.Version)
-		w.Header().Set("X-Syncthing-ID", id.String())
+		w.Header().Set("X-Syncthing-ID", idStr)
 		h.ServeHTTP(w, r)
 	})
 }
@@ -742,8 +745,13 @@ func (*service) getSystemPaths(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *service) getJSMetadata(w http.ResponseWriter, _ *http.Request) {
+	idStr := s.idStr
+	if idStr == "" {
+		// Service built without New (tests): fall back to computing it.
+		idStr = s.id.String()
+	}
 	meta, _ := json.Marshal(map[string]any{
-		"deviceID":      s.id.String(),
+		"deviceID":      idStr,
 		"deviceIDShort": s.id.Short().String(),
 		"authenticated": true,
 	})
@@ -859,13 +867,24 @@ func (s *service) postDBRevert(_ http.ResponseWriter, r *http.Request) {
 }
 
 func getPagingParams(qs url.Values) (int, int) {
+	// Cap page and perpage so that (page-1)*perpage, as computed by
+	// getFolderErrors and by the model (newPager, Jobs), cannot
+	// overflow int64 and turn negative: with both capped at
+	// 1<<31-1 the product stays below 2^62. The cap also keeps the
+	// value in range of int on 32-bit builds. The default perpage
+	// (1<<16) is unchanged.
+	const maxPagingParam = 1<<31 - 1
 	page, err := strconv.Atoi(qs.Get("page"))
 	if err != nil || page < 1 {
 		page = 1
+	} else if page > maxPagingParam {
+		page = maxPagingParam
 	}
 	perpage, err := strconv.Atoi(qs.Get("perpage"))
 	if err != nil || perpage < 1 {
 		perpage = 1 << 16
+	} else if perpage > maxPagingParam {
+		perpage = maxPagingParam
 	}
 	return page, perpage
 }
@@ -1085,7 +1104,12 @@ func (s *service) getSystemStatus(w http.ResponseWriter, _ *http.Request) {
 
 	tilde, _ := fs.ExpandTilde("~")
 	res := make(map[string]any)
-	res["myID"] = s.id.String()
+	myID := s.idStr
+	if myID == "" {
+		// Service built without New (tests): fall back to computing it.
+		myID = s.id.String()
+	}
+	res["myID"] = myID
 	res["goroutines"] = runtime.NumGoroutine()
 	res["alloc"] = m.Alloc
 	res["sys"] = m.Sys - m.HeapReleased
@@ -1903,9 +1927,17 @@ func (f jsonFileInfo) MarshalJSON() ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	platform, err := json.Marshal(pf.Platform)
-	if err != nil {
-		return nil, err
+	// The platform is usually empty (syncOwnership/syncXattrs off):
+	// append the literal rendering of PlatformData{} directly instead
+	// of marshaling it (byte-identical, see TestJsonFileInfoGolden).
+	// A non-empty platform still goes through json.Marshal.
+	var platform []byte
+	if pf.Platform != (protocol.PlatformData{}) {
+		var err error
+		platform, err = json.Marshal(pf.Platform)
+		if err != nil {
+			return nil, err
+		}
 	}
 	mt := pf.ModTime()
 	if y := mt.Year(); y < 0 || y >= 10000 {
@@ -1913,7 +1945,15 @@ func (f jsonFileInfo) MarshalJSON() ([]byte, error) {
 		return nil, err
 	}
 
-	buf := make([]byte, 0, 400+len(name)+len(platform)+32*len(pf.Version.Counters))
+	// In the empty case platform is nil and the literal below is
+	// appended instead; account for its length in the capacity so
+	// the buffer does not have to grow (which would cost back the
+	// allocation just saved).
+	platformLen := len(platform)
+	if platform == nil {
+		platformLen = len(`{"Unix":null,"Windows":null,"Linux":null,"Darwin":null,"FreeBSD":null,"NetBSD":null}`)
+	}
+	buf := make([]byte, 0, 400+len(name)+platformLen+32*len(pf.Version.Counters))
 	buf = append(buf, `{"name":`...)
 	buf = append(buf, name...)
 	// The type is a FILE_INFO_TYPE_* enum name (letters, digits and
@@ -1974,7 +2014,11 @@ func (f jsonFileInfo) MarshalJSON() ([]byte, error) {
 	buf = append(buf, `,"localFlags":`...)
 	buf = strconv.AppendUint(buf, uint64(pf.FileLocalFlags()), 10)
 	buf = append(buf, `,"platform":`...)
-	buf = append(buf, platform...)
+	if platform != nil {
+		buf = append(buf, platform...)
+	} else {
+		buf = append(buf, `{"Unix":null,"Windows":null,"Linux":null,"Darwin":null,"FreeBSD":null,"NetBSD":null}`...)
+	}
 	// []byte fields are base64 (standard encoding, padded) in JSON:
 	// nil renders as null, an empty non-nil slice as "".
 	buf = append(buf, `,"blocksHash":`...)

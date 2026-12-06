@@ -277,7 +277,9 @@ func (s *indexHandler) sendIndexBatch(ctx context.Context) error {
 			// can't happen, once an error is returned the index sender exits
 			panic(fmt.Sprintf("bug: once failed it should stay failed (%v)", batchError))
 		}
-		l.Debugf("%v: Sending %d files", s, len(fs))
+		if l.ShouldDebug("model") {
+			l.Debugf("%v: Sending %d files", s, len(fs))
+		}
 
 		lastSequence := fs[len(fs)-1].Sequence
 		var err error
@@ -375,7 +377,9 @@ func (s *indexHandler) receive(fs []protocol.FileInfo, update bool, op string, p
 		}
 	}
 
-	l.Debugf("Received %d files for %s from %s, prevSeq=%d, lastSeq=%d", len(fs), s.folder, deviceID.Short(), prevSequence, lastSequence)
+	if l.ShouldDebug("model") {
+		l.Debugf("Received %d files for %s from %s, prevSeq=%d, lastSeq=%d", len(fs), s.folder, deviceID.Short(), prevSequence, lastSequence)
+	}
 
 	// Verify that the previous sequence number matches what we expected
 	exp, err := s.sdb.GetDeviceSequence(s.folder, deviceID)

@@ -171,30 +171,61 @@ func (s *folderDB) neededGlobalFilesRemote(device protocol.DeviceID, selectOpts 
 	//
 	// - all the valid, deleted global files that have a corresponding
 	//   non-deleted and valid remote file (of any version)
+	//
+	// The two cases are disjoint in g.deleted, so instead of a UNION
+	// ALL they are a single SELECT with an OR. A compound SELECT
+	// would also reject ORDER BY RANDOM() (appended by
+	// AllNeededGlobalFiles), which a single SELECT accepts.
+	//
+	// The remote file is probed by device_idx directly (an int),
+	// looked up once here from the devices table, instead of joining
+	// devices per probe to compare the device_id string. The lookup
+	// is a plain read through the cached statement: deviceIdxLocked
+	// would write (INSERT ... ON CONFLICT) on a read path. An
+	// unknown device yields no rows, which maps to deviceIdx -1;
+	// no idx is ever -1, so the probes simply never match.
+	var deviceIdx int64 = -1
+	if err := s.stmt(`
+		SELECT idx FROM devices WHERE device_id = ?
+	`).Get(&deviceIdx, device.String()); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		it, errFn := iterStructs[indirectFI](nil, err)
+		return itererr.Map(it, errFn, func(ind indirectFI) (protocol.FileInfo, error) {
+			ind.SkipBlocks = true
+			return ind.FileInfo()
+		})
+	}
 
+	// file_names leads the join, pinned with CROSS JOIN: starting
+	// from files scans every global row and sorts by name, while
+	// starting from the names walks them in order and probes the
+	// file per name.
+	//
+	// For the size/modified orders the join must be a plain JOIN
+	// instead: only then is the planner free to drive the query
+	// from files directly (a scan of g is cheaper than walking the
+	// 50k names when ~half of them pass the filter). Alphabetic
+	// and random keep the CROSS JOIN, as in
+	// neededGlobalFilesLocal.
+	join := "CROSS JOIN"
+	if strings.Contains(selectOpts, "g.size") || strings.Contains(selectOpts, "g.modified") {
+		join = "JOIN"
+	}
 	it, errFn := iterStructs[indirectFI](s.stmt(`
 		SELECT fi.fiprotobuf, g.num_blocks, n.name, g.size, g.modified FROM file_names n
-		CROSS JOIN files g ON g.name_idx = n.idx
+		`+join+` files g ON g.name_idx = n.idx
 		INNER JOIN fileinfos fi ON fi.sequence = g.sequence
-		WHERE g.local_flags & {{.FlagLocalGlobal}} != 0 AND NOT g.deleted AND g.local_flags & {{.LocalInvalidFlags}} = 0 AND NOT EXISTS (
-			SELECT 1 FROM FILES f
-			INNER JOIN devices d ON d.idx = f.device_idx
-			WHERE f.name_idx = g.name_idx AND f.version_idx = g.version_idx AND d.device_id = ?
-		)
-
-		UNION ALL
-
-		SELECT fi.fiprotobuf, g.num_blocks, n.name, g.size, g.modified FROM file_names n
-		CROSS JOIN files g ON g.name_idx = n.idx
-		INNER JOIN fileinfos fi ON fi.sequence = g.sequence
-		WHERE g.local_flags & {{.FlagLocalGlobal}} != 0 AND g.deleted AND g.local_flags & {{.LocalInvalidFlags}} = 0 AND EXISTS (
-			SELECT 1 FROM FILES f
-			INNER JOIN devices d ON d.idx = f.device_idx
-			WHERE f.name_idx = g.name_idx AND d.device_id = ? AND NOT f.deleted AND f.local_flags & {{.LocalInvalidFlags}} = 0
+		WHERE g.local_flags & {{.FlagLocalGlobal}} != 0 AND g.local_flags & {{.LocalInvalidFlags}} = 0 AND (
+			(NOT g.deleted AND NOT EXISTS (
+				SELECT 1 FROM FILES f
+				WHERE f.name_idx = g.name_idx AND f.version_idx = g.version_idx AND f.device_idx = ?
+			)) OR (g.deleted AND EXISTS (
+				SELECT 1 FROM FILES f
+				WHERE f.name_idx = g.name_idx AND f.device_idx = ? AND NOT f.deleted AND f.local_flags & {{.LocalInvalidFlags}} = 0
+			))
 		)
 	`+selectOpts).Queryx(
-		device.String(),
-		device.String(),
+		deviceIdx,
+		deviceIdx,
 		limit,
 		offset,
 	))

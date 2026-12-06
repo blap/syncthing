@@ -418,7 +418,9 @@ func (f *folder) pull(ctx context.Context) (success bool, err error) {
 	// that up-to-date folders are also periodically health-checked.
 	err = f.getHealthErrorWithoutIgnores()
 	if err != nil {
-		f.sl.DebugContext(ctx, "Skipping pull due to folder error", slogutil.Error(err))
+		if l.ShouldDebug("model") {
+			f.sl.DebugContext(ctx, "Skipping pull due to folder error", slogutil.Error(err))
+		}
 		return false, err
 	}
 
@@ -457,7 +459,9 @@ func (f *folder) pull(ctx context.Context) (success bool, err error) {
 	}()
 	err = f.getHealthErrorAndLoadIgnores()
 	if err != nil {
-		f.sl.DebugContext(ctx, "Skipping pull due to folder error", slogutil.Error(err))
+		if l.ShouldDebug("model") {
+			f.sl.DebugContext(ctx, "Skipping pull due to folder error", slogutil.Error(err))
+		}
 		return false, err
 	}
 	f.setError(ctx, nil)
@@ -774,7 +778,9 @@ outer:
 
 			if ignoredParent != "" && !fs.IsParent(fi.Name, ignoredParent) {
 				for _, file := range toIgnore {
-					f.sl.DebugContext(ctx, "Marking file as ignored", slogutil.FilePath(file.Name))
+					if l.ShouldDebug("model") {
+						f.sl.DebugContext(ctx, "Marking file as ignored", slogutil.FilePath(file.Name))
+					}
 					nf := file
 					nf.SetIgnored()
 					if ok, err := batch.Update(nf); err != nil {
@@ -806,7 +812,9 @@ outer:
 					continue
 				}
 
-				f.sl.DebugContext(ctx, "Marking file as ignored", slogutil.FilePath(fi.Name))
+				if l.ShouldDebug("model") {
+					f.sl.DebugContext(ctx, "Marking file as ignored", slogutil.FilePath(fi.Name))
+				}
 				nf := fi
 				nf.SetIgnored()
 				if ok, err := batch.Update(nf); err != nil {
@@ -846,7 +854,9 @@ outer:
 					// sure the file gets in sync on the following pull.
 					nf.Version = protocol.Vector{}
 				}
-				f.sl.DebugContext(ctx, "Marking file as deleted", slogutil.FilePath(nf.Name))
+				if l.ShouldDebug("model") {
+					f.sl.DebugContext(ctx, "Marking file as deleted", slogutil.FilePath(nf.Name))
+				}
 				if ok, err := batch.Update(nf); err != nil {
 					return 0, err
 				} else if ok {
@@ -860,13 +870,17 @@ outer:
 						return 0, err
 					case !ok:
 					case gf.IsReceiveOnlyChanged():
-						f.sl.DebugContext(ctx, "Removing deleted receive-only item that is globally receive-only from db", slogutil.FilePath(fi.Name))
+						if l.ShouldDebug("model") {
+							f.sl.DebugContext(ctx, "Removing deleted receive-only item that is globally receive-only from db", slogutil.FilePath(fi.Name))
+						}
 						batch.Remove(fi.Name)
 						changes++
 					case gf.IsDeleted():
 						// Our item is deleted and the global item is deleted too. We just
 						// pretend it is a normal deleted file (nobody cares about that).
-						f.sl.DebugContext(ctx, "Marking globally deleted item as not locally changed", slogutil.FilePath(fi.Name))
+						if l.ShouldDebug("model") {
+							f.sl.DebugContext(ctx, "Marking globally deleted item as not locally changed", slogutil.FilePath(fi.Name))
+						}
 						fi.LocalFlags &^= protocol.FlagLocalReceiveOnly
 						if ok, err := batch.Update(fi); err != nil {
 							return 0, err
@@ -878,7 +892,9 @@ outer:
 					// No need to bump the version for a file that was and is
 					// deleted and just the folder type/local flags changed.
 					fi.LocalFlags &^= protocol.FlagLocalReceiveOnly
-					f.sl.DebugContext(ctx, "Removing receive-only flag on deleted item", slogutil.FilePath(fi.Name))
+					if l.ShouldDebug("model") {
+						f.sl.DebugContext(ctx, "Removing receive-only flag on deleted item", slogutil.FilePath(fi.Name))
+					}
 					if ok, err := batch.Update(fi); err != nil {
 						return 0, err
 					} else if ok {
@@ -896,7 +912,9 @@ outer:
 
 		if len(toIgnore) > 0 {
 			for _, file := range toIgnore {
-				f.sl.DebugContext(ctx, "Marking file as ignored", slogutil.FilePath(file.Name))
+				if l.ShouldDebug("model") {
+					f.sl.DebugContext(ctx, "Marking file as ignored", slogutil.FilePath(file.Name))
+				}
 				nf := file
 				nf.SetIgnored()
 				if ok, err := batch.Update(nf); err != nil {

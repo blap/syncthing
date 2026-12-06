@@ -166,6 +166,13 @@ func (w *walker) walk(ctx context.Context) chan ScanResult {
 		realToHashChan := make(chan protocol.FileInfo)
 		done := make(chan struct{})
 		progress := newByteCounter()
+		// Single close point for the byteCounter: the inner progress
+		// goroutine below is only started when count > 0, so closing
+		// there leaked one ticker goroutine per walk with nothing to
+		// hash. Close() only stops the ticker; Total()/Rate()/
+		// Update() stay safe afterwards (atomics), and the inner
+		// goroutine exits via <-done or <-ctx.Done().
+		defer progress.Close()
 
 		newParallelHasher(ctx, w.Folder, w.Filesystem, w.Hashers, finishedChan, realToHashChan, progress, done)
 
@@ -196,8 +203,6 @@ func (w *walker) walk(ctx context.Context) chan ScanResult {
 		// A routine which actually emits the FolderScanProgress events
 		// every w.ProgressTicker ticks, until the hasher routines terminate.
 		go func() {
-			defer progress.Close()
-
 			emitProgressEvent := func() {
 				current := progress.Total()
 				rate := progress.Rate()

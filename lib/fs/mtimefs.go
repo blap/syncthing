@@ -196,7 +196,14 @@ func (f *mtimeFS) save(name string, ondisk, virtual time.Time) {
 	if f.cache == nil {
 		f.cache = make(map[string][2]time.Time)
 	}
-	f.cache[name] = [2]time.Time{ondisk, virtual}
+	// Same bound as load(): do not grow the cache past
+	// maxMtimeCacheEntries. An already-cached name is still updated
+	// (no growth), so a full cache never leaves a stale mapping
+	// behind; a new name is dropped and the next load() re-reads the
+	// database, which remains the source of truth.
+	if _, ok := f.cache[name]; ok || len(f.cache) < maxMtimeCacheEntries {
+		f.cache[name] = [2]time.Time{ondisk, virtual}
+	}
 }
 
 func (f *mtimeFS) load(name string) (ondisk, virtual time.Time) {

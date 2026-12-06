@@ -69,16 +69,32 @@ func TestPutBucketNumbers(t *testing.T) {
 }
 
 func TestBufferPoolBoxRecycling(t *testing.T) {
+	// sync.Pool.Put randomly drops one in four items when the race
+	// detector is enabled (Go source: "Randomly drop x on floor"),
+	// so a single Put/Get round-trip is not guaranteed to return
+	// the pooled buffer. Each round-trip below is retried until
+	// the pool cooperates; a genuine recycling bug fails every
+	// attempt. (Disabling GC does not help: the drop is in Put,
+	// not in GC.)
 	bp := newBufferPool()
 
 	// Round-trip: a Put buffer comes back from Get with the same
 	// backing array.
-	bs := bp.Get(MinBlockSize)
-	for i := range bs {
-		bs[i] = 0xAB
+	var bs, bs2 []byte
+	for attempt := 0; attempt < 10; attempt++ {
+		bs = bp.Get(MinBlockSize)
+		for i := range bs {
+			bs[i] = 0xAB
+		}
+		bp.Put(bs)
+		bs2 = bp.Get(MinBlockSize)
+		if len(bs2) == MinBlockSize && &bs2[0] == &bs[0] {
+			break
+		}
+		// The pool dropped the buffer; hand the fresh one back
+		// and try again.
+		bp.Put(bs2)
 	}
-	bp.Put(bs)
-	bs2 := bp.Get(MinBlockSize)
 	if len(bs2) != MinBlockSize || &bs2[0] != &bs[0] {
 		t.Fatalf("round-tripped buffer differs: len %d, same backing array: %v", len(bs2), &bs2[0] == &bs[0])
 	}
@@ -91,12 +107,21 @@ func TestBufferPoolBoxRecycling(t *testing.T) {
 	// Hit in a bigger bucket: a buffer Put at 2*MinBlockSize must
 	// satisfy a smaller Get, and the recycled box must not alias the
 	// live buffer when another Put reuses it.
-	big := bp.Get(2 * MinBlockSize)
-	for i := range big {
-		big[i] = 0xCD
+	var big, small []byte
+	for attempt := 0; attempt < 10; attempt++ {
+		big = bp.Get(2 * MinBlockSize)
+		for i := range big {
+			big[i] = 0xCD
+		}
+		bp.Put(big)
+		small = bp.Get(MinBlockSize)
+		if len(small) == MinBlockSize && cap(small) == 2*MinBlockSize {
+			break
+		}
+		// Do NOT hand small back to the pool here: it would land
+		// in bucket 0 and shadow the bigger bucket on the next
+		// attempt's Get, so the loop could never reach it.
 	}
-	bp.Put(big)
-	small := bp.Get(MinBlockSize)
 	if len(small) != MinBlockSize || cap(small) != 2*MinBlockSize {
 		t.Fatalf("expected a %d byte buffer from the bigger bucket, got len %d cap %d", MinBlockSize, len(small), cap(small))
 	}

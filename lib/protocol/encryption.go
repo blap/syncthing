@@ -17,6 +17,7 @@ import (
 	"io"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/miscreant/miscreant.go"
@@ -50,13 +51,22 @@ type encryptedModel struct {
 	model      rawModel
 	folderKeys *folderKeyRegistry
 	keyGen     *KeyGenerator
+	// Pools of AES-SIV AEADs, one pool per fileKey, so Request does not
+	// pay a NewAEAD per block. Pointers, not values: the methods have
+	// value receivers, and copying a sync.Map or atomic.Int64 would
+	// copy a lock (vet copylocks). The map is capped at
+	// fileKeyCacheEntries pools; above the cap a fresh AEAD is used.
+	sivPools     *sync.Map // [32]byte -> *sync.Pool of cipher.AEAD
+	sivPoolCount *atomic.Int64
 }
 
 func newEncryptedModel(model rawModel, keyGen *KeyGenerator) encryptedModel {
 	return encryptedModel{
-		model:      model,
-		folderKeys: newFolderKeyRegistry(),
-		keyGen:     keyGen,
+		model:        model,
+		folderKeys:   newFolderKeyRegistry(),
+		keyGen:       keyGen,
+		sivPools:     &sync.Map{},
+		sivPoolCount: new(atomic.Int64),
 	}
 }
 
@@ -103,14 +113,50 @@ func (e encryptedModel) Request(req *Request) (RequestResponse, error) {
 		return nil, errors.New("short request")
 	}
 
-	// Decrypt the block hash.
+	// Decrypt the block hash with a pooled AES-SIV AEAD for this
+	// fileKey: NewAEAD costs ~1,200 B/5 allocs per block. Sequential
+	// reuse of the AEAD is safe (s2v resets its internal state on
+	// every call), while concurrent use of one AEAD is not — the AEAD
+	// is checked out of the pool, used for both Open attempts, and
+	// returned before any other use. The pool map is capped at
+	// fileKeyCacheEntries entries; above the cap a fresh AEAD is used
+	// (no regression, just no saving).
 	fileKey := e.keyGen.FileKey(realName, folderKey)
 	var additional [8]byte
 	binary.BigEndian.PutUint64(additional[:], uint64(realOffset))
-	realHash, err := decryptDeterministic(req.Hash, fileKey, additional[:])
-	if err != nil {
-		// "Legacy", no offset additional data?
-		realHash, err = decryptDeterministic(req.Hash, fileKey, nil)
+	var realHash []byte
+	var sivPool *sync.Pool
+	if v, ok := e.sivPools.Load(*fileKey); ok {
+		sivPool = v.(*sync.Pool)
+	} else if e.sivPoolCount.Add(1) <= fileKeyCacheEntries {
+		sivPool = &sync.Pool{New: func() any {
+			aead, err := miscreant.NewAEAD(miscreantAlgo, fileKey[:], 0)
+			if err != nil {
+				panic("cipher failure: " + err.Error())
+			}
+			return aead
+		}}
+		if actual, loaded := e.sivPools.LoadOrStore(*fileKey, sivPool); loaded {
+			sivPool = actual.(*sync.Pool)
+			e.sivPoolCount.Add(-1)
+		}
+	} else {
+		e.sivPoolCount.Add(-1)
+	}
+	if sivPool != nil {
+		aead := sivPool.Get().(cipher.AEAD)
+		realHash, err = aead.Open(nil, nil, req.Hash, additional[:])
+		if err != nil {
+			// "Legacy", no offset additional data?
+			realHash, err = aead.Open(nil, nil, req.Hash, nil)
+		}
+		sivPool.Put(aead)
+	} else {
+		realHash, err = decryptDeterministic(req.Hash, fileKey, additional[:])
+		if err != nil {
+			// "Legacy", no offset additional data?
+			realHash, err = decryptDeterministic(req.Hash, fileKey, nil)
+		}
 	}
 	if err != nil {
 		return nil, fmt.Errorf("decrypting block hash: %w", err)
@@ -171,6 +217,13 @@ type encryptedConnection struct {
 	conn       *rawConnection
 	folderKeys *folderKeyRegistry
 	keyGen     *KeyGenerator
+	// Pools of AES-SIV AEADs, one pool per fileKey, so Request does not
+	// pay a NewAEAD per block. Pointers, not values: the methods have
+	// value receivers, and copying a sync.Map or atomic.Int64 would
+	// copy a lock (vet copylocks). The map is capped at
+	// fileKeyCacheEntries pools; above the cap a fresh AEAD is used.
+	sivPools     *sync.Map // [32]byte -> *sync.Pool of cipher.AEAD
+	sivPoolCount *atomic.Int64
 }
 
 func newEncryptedConnection(ci ConnectionInfo, conn *rawConnection, folderKeys *folderKeyRegistry, keyGen *KeyGenerator) encryptedConnection {
@@ -179,6 +232,8 @@ func newEncryptedConnection(ci ConnectionInfo, conn *rawConnection, folderKeys *
 		conn:           conn,
 		folderKeys:     folderKeys,
 		keyGen:         keyGen,
+		sivPools:       &sync.Map{},
+		sivPoolCount:   new(atomic.Int64),
 	}
 }
 
@@ -220,7 +275,43 @@ func (e encryptedConnection) Request(ctx context.Context, req *Request) ([]byte,
 	encSize += blockOverhead
 	encName := encryptName(req.Name, folderKey)
 	encOffset := req.Offset + int64(req.BlockNo*blockOverhead)
-	encHash := encryptBlockHash(req.Hash, req.Offset, fileKey)
+	// Encrypt the block hash with a pooled AES-SIV AEAD for this
+	// fileKey: NewAEAD costs ~1,200 B/5 allocs per block. Sequential
+	// reuse of the AEAD is safe (s2v resets its internal state on
+	// every call), while concurrent use of one AEAD is not — the AEAD
+	// is checked out of the pool, used once, and returned before any
+	// other use. The pool map is capped at fileKeyCacheEntries
+	// entries; above the cap a fresh AEAD is used (no regression,
+	// just no saving). The offset goes into the encrypted block hash
+	// as additional data, essentially mixing in with the nonce.
+	var additional [8]byte
+	binary.BigEndian.PutUint64(additional[:], uint64(req.Offset))
+	var encHash []byte
+	var sivPool *sync.Pool
+	if v, ok := e.sivPools.Load(*fileKey); ok {
+		sivPool = v.(*sync.Pool)
+	} else if e.sivPoolCount.Add(1) <= fileKeyCacheEntries {
+		sivPool = &sync.Pool{New: func() any {
+			aead, err := miscreant.NewAEAD(miscreantAlgo, fileKey[:], 0)
+			if err != nil {
+				panic("cipher failure: " + err.Error())
+			}
+			return aead
+		}}
+		if actual, loaded := e.sivPools.LoadOrStore(*fileKey, sivPool); loaded {
+			sivPool = actual.(*sync.Pool)
+			e.sivPoolCount.Add(-1)
+		}
+	} else {
+		e.sivPoolCount.Add(-1)
+	}
+	if sivPool != nil {
+		aead := sivPool.Get().(cipher.AEAD)
+		encHash = aead.Seal(nil, nil, req.Hash, additional[:])
+		sivPool.Put(aead)
+	} else {
+		encHash = encryptBlockHash(req.Hash, req.Offset, fileKey)
+	}
 
 	// Perform that request, getting back an encrypted block.
 

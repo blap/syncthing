@@ -202,7 +202,7 @@ func TestGetPagingParams32BitSafe(t *testing.T) {
 		{"page=32768&perpage=65536", 32768, 65536},            // largest fitting product with default perpage
 		{"page=32769&perpage=65536", 32768, 65536},            // capped: (32769-1)*65536 would exceed int32
 		{"page=2147483647&perpage=2147483647", 2, 2147483647}, // worst case
-		{"page=2147483647&perpage=1", 2147483647, 1},
+		{"page=2147483647&perpage=1", 2147483647, 1},          // audit 7 C7: the echoed page must stay 2^31-1, never wrap to a negative number on 32-bit builds (uncapped maxPage is 2^31 here)
 	}
 	for _, tc := range cases {
 		qs, err := url.ParseQuery(tc.query)
@@ -212,6 +212,12 @@ func TestGetPagingParams32BitSafe(t *testing.T) {
 		page, perpage := getPagingParams(qs)
 		if page != tc.wantPage || perpage != tc.wantPerpage {
 			t.Errorf("getPagingParams(%q) = (%d, %d), want (%d, %d)", tc.query, page, perpage, tc.wantPage, tc.wantPerpage)
+		}
+		// The echoed page itself must stay within [1, 2^31-1]:
+		// a negative page would be served verbatim in the JSON
+		// response (audit 7 C7).
+		if page < 1 || page > 2147483647 {
+			t.Errorf("getPagingParams(%q): echoed page %d out of range [1, 2^31-1]", tc.query, page)
 		}
 		// The product as computed on a 32-bit build must stay
 		// non-negative and equal to the 64-bit product.
@@ -279,5 +285,22 @@ func TestRestPingGetHealthBytes(t *testing.T) {
 		if ct := w.Header().Get("Content-Type"); ct != "application/json" {
 			t.Errorf("%s: Content-Type %q, want application/json", tc.name, ct)
 		}
+	}
+}
+
+// Audit 7 C8: getEventSub on a service built without New must not
+// panic on the uninitialized eventSubs map; the nil-guard must
+// initialize all three maps.
+func TestGetEventSubNilGuard(t *testing.T) {
+	t.Parallel()
+
+	s := &service{evLogger: events.NoopLogger}
+	sub := s.getEventSub(DefaultEventMask)
+	if sub == nil {
+		t.Fatal("getEventSub returned nil subscription")
+	}
+	// A second mask must get its own subscription.
+	if s.getEventSub(events.StartupComplete) == nil {
+		t.Fatal("getEventSub returned nil subscription for second mask")
 	}
 }

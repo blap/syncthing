@@ -38,7 +38,15 @@ func copyRangeCopyFileRange(src, dst basicFile, srcOffset, dstOffset, size int64
 		if err != nil && err != syscall.EAGAIN {
 			return err
 		}
-		// Handle case where err == EAGAIN and n == -1 (it's not clear if that can happen)
+		if err == syscall.EAGAIN && n <= 0 {
+			// EAGAIN with no progress (the syscall returns n == -1
+			// on error): retrying here would spin forever if the
+			// condition persists, as size never decreases. Return
+			// the error instead, so AllWithFallback tries the next
+			// method (eventually the standard one, which re-copies
+			// from the original offsets over any partial copy).
+			return err
+		}
 		if n > 0 {
 			size -= int64(n)
 		}

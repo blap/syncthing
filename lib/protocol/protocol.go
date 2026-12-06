@@ -546,8 +546,24 @@ func (c *rawConnection) dispatcherLoop() (err error) {
 			err = c.handleIndexUpdate(idxUp)
 
 		case *bep.Request:
+			// The generic protovalidate.Validate is skipped for
+			// requests (see readMessageAfterHeader); the constraints
+			// from proto/bep/bep.proto are enforced inline here
+			// instead, and must stay in sync with that file.
+			if msg.Id < 0 {
+				return newProtocolError(fmt.Errorf("request id %d is negative", msg.Id), msgContext())
+			}
+			if len(msg.Folder) > 1024 {
+				return newProtocolError(fmt.Errorf("request folder name exceeds maximum length 1024"), msgContext())
+			}
+			if len(msg.Name) > 32767 {
+				return newProtocolError(fmt.Errorf("request file name exceeds maximum length 32767"), msgContext())
+			}
 			if err := checkFilename(msg.Name); err != nil {
 				return newProtocolError(err, msgContext())
+			}
+			if msg.Offset < 0 {
+				return newProtocolError(fmt.Errorf("request offset %d is negative", msg.Offset), msgContext())
 			}
 			if msg.Size < 0 {
 				return newProtocolError(fmt.Errorf("request size %d too small", msg.Size), msgContext())
@@ -555,11 +571,14 @@ func (c *rawConnection) dispatcherLoop() (err error) {
 			if msg.Size > MaxRequestSize {
 				return newProtocolError(fmt.Errorf("request size %d exceeds maximum allowed", msg.Size), msgContext())
 			}
-			if len(msg.Hash) == 0 {
+			if msg.BlockNo < 0 {
+				return newProtocolError(fmt.Errorf("request block number %d is negative", msg.BlockNo), msgContext())
+			}
+			if l := len(msg.Hash); l != 32 && l != 48 {
 				// Syncthing versions older than v1.28.1 omit the hash in
 				// encrypted requests from trusted devices (a rare config)
 				// and will run into this.
-				return newProtocolError(errors.New("request missing block hash"), msgContext())
+				return newProtocolError(fmt.Errorf("request block hash length %d, expected 32 or 48", l), msgContext())
 			}
 			go c.handleRequest(requestFromWire(msg))
 
@@ -719,9 +738,15 @@ func (c *rawConnection) readMessageAfterHeader(hdr *bep.Header, fourByteBuf []by
 	// block hash length (32 bytes plaintext, 48 bytes encrypted),
 	// file name length (max 32767 per proto/bep/bep.proto),
 	// non-negative file size, folder length (max 1024), non-negative
-	// last/prev sequence and non-negative file sequence. All other
-	// message types still go through protovalidate.Validate.
+	// last/prev sequence and non-negative file sequence. Request and
+	// DownloadProgress messages skip it too: Validate costs ~72 B/3
+	// allocs per Request and ~144 B/3 per DownloadProgress, and their
+	// constraints are enforced inline instead — Request in
+	// dispatcherLoop, DownloadProgress below. All three inline sets
+	// must stay in sync with proto/bep/bep.proto. All other message
+	// types still go through protovalidate.Validate.
 	isIndex := false
+	skipValidate := false
 	var files []*bep.FileInfo
 	var folder string
 	var lastSeq, prevSeq int64
@@ -732,6 +757,30 @@ func (c *rawConnection) readMessageAfterHeader(hdr *bep.Header, fourByteBuf []by
 	case *bep.IndexUpdate:
 		files, isIndex = m.Files, true
 		folder, lastSeq, prevSeq = m.Folder, m.LastSequence, m.PrevSequence
+	case *bep.Request:
+		// Validated inline in dispatcherLoop (see there).
+		skipValidate = true
+	case *bep.DownloadProgress:
+		if len(m.Folder) > 1024 {
+			return nil, fmt.Errorf("validating message: folder name exceeds maximum length 1024")
+		}
+		for _, u := range m.Updates {
+			if len(u.Name) > 32767 {
+				return nil, fmt.Errorf("validating message: file name exceeds maximum length 32767")
+			}
+			if u.Version != nil && len(u.Version.Counters) > 1024 {
+				return nil, fmt.Errorf("validating message: download progress version exceeds maximum 1024 counters")
+			}
+			for _, bi := range u.BlockIndexes {
+				if bi < 0 {
+					return nil, fmt.Errorf("validating message: block index %d is negative", bi)
+				}
+			}
+			if u.BlockSize < 0 {
+				return nil, fmt.Errorf("validating message: block size %d is negative", u.BlockSize)
+			}
+		}
+		skipValidate = true
 	}
 	if isIndex {
 		if len(folder) > 1024 {
@@ -759,8 +808,10 @@ func (c *rawConnection) readMessageAfterHeader(hdr *bep.Header, fourByteBuf []by
 				}
 			}
 		}
-	} else if err := protovalidate.Validate(msg); err != nil {
-		return nil, fmt.Errorf("validating message: %w", err)
+	} else if !skipValidate {
+		if err := protovalidate.Validate(msg); err != nil {
+			return nil, fmt.Errorf("validating message: %w", err)
+		}
 	}
 
 	return msg, nil

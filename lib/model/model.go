@@ -897,20 +897,33 @@ func (m *model) Completion(device protocol.DeviceID, folder string) (FolderCompl
 	}
 
 	// We want completion for all (shared) folders as an aggregate.
+	// Snapshot the includable folder IDs under a short read lock, then
+	// release it before calling folderCompletion: it takes m.mut.RLock
+	// itself, and holding the lock across it could stall a writer.
+	// folderCfgs holds the running folders only, which is exactly the
+	// set this loop used to keep: paused folders were skipped, and a
+	// folder that is neither paused nor in folderCfgs cannot exist
+	// outside a restart, which holds the write lock throughout.
 	var comp FolderCompletion
-	for _, fcfg := range m.cfg.FolderList() {
+	m.mut.RLock()
+	folders := make([]string, 0, len(m.folderCfgs))
+	for id, fcfg := range m.folderCfgs {
 		if fcfg.Paused {
 			continue
 		}
 		if device == protocol.LocalDeviceID || fcfg.SharedWith(device) {
-			folderComp, err := m.folderCompletion(device, fcfg.ID)
-			if errors.Is(err, ErrFolderPaused) {
-				continue
-			} else if err != nil {
-				return FolderCompletion{}, err
-			}
-			comp.add(folderComp)
+			folders = append(folders, id)
 		}
+	}
+	m.mut.RUnlock()
+	for _, folder := range folders {
+		folderComp, err := m.folderCompletion(device, folder)
+		if errors.Is(err, ErrFolderPaused) {
+			continue
+		} else if err != nil {
+			return FolderCompletion{}, err
+		}
+		comp.add(folderComp)
 	}
 	return comp, nil
 }
@@ -1508,13 +1521,20 @@ func (m *model) ccHandleFolders(folders []protocol.Folder, deviceCfg config.Devi
 
 	indexHandlers.RemoveAllExcept(seenFolders)
 
-	// Explicitly mark folders we offer, but the remote has not accepted
-	for folderID, cfg := range m.cfg.Folders() {
+	// Explicitly mark folders we offer, but the remote has not accepted.
+	// folderCfgs holds the running folders only; a paused folder is not
+	// in the map and keeps the zero state (remoteFolderUnknown) instead
+	// of remoteFolderNotSharing. Every consumer treats both as "not
+	// valid", and Completion never reads the state of a paused folder,
+	// so the difference is unobservable.
+	m.mut.RLock()
+	for folderID, cfg := range m.folderCfgs {
 		if _, seen := seenFolders[folderID]; !seen && cfg.SharedWith(deviceID) {
 			l.Debugf("Remote device %v has not accepted sharing folder %s", deviceID.Short(), cfg.Description())
 			seenFolders[folderID] = remoteFolderNotSharing
 		}
 	}
+	m.mut.RUnlock()
 
 	expiredPendingList := make([]map[string]string, 0, len(expiredPending))
 	for folder := range expiredPending {

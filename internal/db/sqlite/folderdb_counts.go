@@ -27,11 +27,25 @@ func (s *folderDB) CountLocal(device protocol.DeviceID) (db.Counts, error) {
 	// costs more than the few rows in this table. The Scan arguments
 	// are in exactly the SELECT column order below (type, count, size,
 	// local_flags, deleted) — keep the SELECT and the Scan in sync.
-	rows, err := s.stmt(`
-		SELECT s.type, s.count, s.size, s.local_flags, s.deleted FROM counts s
-		INNER JOIN devices d ON d.idx = s.device_idx
-		WHERE d.device_id = ? AND s.local_flags & {{.FlagLocalIgnored}} = 0
-	`).Queryx(device.String())
+	// Fast path for the local device: probe by the cached
+	// localDeviceIdx instead of joining devices and formatting the
+	// device ID string per call. The remote path keeps the join.
+	var query string
+	var args []any
+	if device == protocol.LocalDeviceID {
+		query = `
+			SELECT s.type, s.count, s.size, s.local_flags, s.deleted FROM counts s
+			WHERE s.device_idx = {{.LocalDeviceIdx}} AND s.local_flags & {{.FlagLocalIgnored}} = 0
+		`
+	} else {
+		query = `
+			SELECT s.type, s.count, s.size, s.local_flags, s.deleted FROM counts s
+			INNER JOIN devices d ON d.idx = s.device_idx
+			WHERE d.device_id = ? AND s.local_flags & {{.FlagLocalIgnored}} = 0
+		`
+		args = []any{device.String()}
+	}
+	rows, err := s.stmt(query).Queryx(args...)
 	if err != nil {
 		return db.Counts{}, wrap(err)
 	}

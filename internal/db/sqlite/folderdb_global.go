@@ -27,8 +27,7 @@ func (s *folderDB) GetGlobalFile(file string) (protocol.FileInfo, bool, error) {
 		SELECT fi.fiprotobuf, bl.blprotobuf FROM fileinfos fi
 		INNER JOIN files f on fi.sequence = f.sequence
 		LEFT JOIN blocklists bl ON bl.blocklist_hash = f.blocklist_hash
-		INNER JOIN file_names n ON f.name_idx = n.idx
-		WHERE n.name = ? AND f.local_flags & {{.FlagLocalGlobal}} != 0
+		WHERE f.name_idx = (SELECT idx FROM file_names WHERE name = ?) AND f.local_flags & {{.FlagLocalGlobal}} != 0
 	`).Get(&ind, file)
 	if errors.Is(err, sql.ErrNoRows) {
 		return protocol.FileInfo{}, false, nil

@@ -226,6 +226,11 @@ func (f *mtimeFS) load(name string) (ondisk, virtual time.Time) {
 	if f.gen != gen {
 		// The mapping was updated while we were reading the database;
 		// don't overwrite the fresh value with the stale one we read.
+		// If the fresh mapping is already cached, return it instead
+		// of the stale value we read.
+		if v, ok := f.cache[name]; ok {
+			return v[0], v[1]
+		}
 		return ondisk, virtual
 	}
 	if f.cache == nil {

@@ -1806,7 +1806,14 @@ func (f *sendReceiveFolder) pullBlock(ctx context.Context, state pullBlockState,
 	f.model.mut.RLock()
 	temporary := f.model.blockAvailabilityFromTemporaryRLocked(f.FolderConfiguration, state.file, state.block)
 	f.model.mut.RUnlock()
-	candidates := make([]Availability, 0, len(state.fileAvailability)+len(temporary))
+	// The candidate list is only read by leastBusy and passed by value
+	// to using/done, so it fits in a stack array in the common case
+	// (few devices); fall back to a heap slice when it does not.
+	var buf [8]Availability
+	candidates := buf[:0]
+	if len(state.fileAvailability)+len(temporary) > len(buf) {
+		candidates = make([]Availability, 0, len(state.fileAvailability)+len(temporary))
+	}
 	candidates = append(candidates, state.fileAvailability...)
 	// A device can appear in both lists: it has the file in its index
 	// and is also downloading it into a temp file. Keep a single entry

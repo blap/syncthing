@@ -103,11 +103,21 @@ func (s *folderDB) DropAllIndexIDs() error {
 
 func (s *folderDB) GetDeviceSequence(device protocol.DeviceID) (int64, error) {
 	var res sql.NullInt64
-	err := s.stmt(`
-		SELECT sequence FROM indexids i
-		INNER JOIN devices d ON d.idx = i.device_idx
-		WHERE d.device_id = ?
-	`).Get(&res, device.String())
+	var err error
+	if device == protocol.LocalDeviceID {
+		// Fast path for the local device: probe by the cached
+		// localDeviceIdx instead of joining devices and formatting
+		// the device ID string per call.
+		err = s.stmt(`
+			SELECT sequence FROM indexids WHERE device_idx = {{.LocalDeviceIdx}}
+		`).Get(&res)
+	} else {
+		err = s.stmt(`
+			SELECT sequence FROM indexids i
+			INNER JOIN devices d ON d.idx = i.device_idx
+			WHERE d.device_id = ?
+		`).Get(&res, device.String())
+	}
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, nil
 	}

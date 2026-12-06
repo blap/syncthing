@@ -344,6 +344,137 @@ func TestWriteCompressed(t *testing.T) {
 	}
 }
 
+func TestDownloadProgressValidation(t *testing.T) {
+	// DownloadProgress messages skip the generic protovalidate.Validate;
+	// the constraints from proto/bep/bep.proto are enforced by the
+	// inline checks in readMessageAfterHeader instead. Invalid
+	// messages must be rejected on receipt, valid ones accepted.
+	valid := (&DownloadProgress{
+		Folder: "default",
+		Updates: []FileDownloadProgressUpdate{{
+			Name:         "file",
+			Version:      Vector{Counters: []Counter{{ID: 1, Value: 1}}},
+			BlockIndexes: []int{0, 1},
+			BlockSize:    128 << 10,
+		}},
+	}).toWire()
+	invalid := map[string]*bep.DownloadProgress{
+		"folder too long": {Folder: strings.Repeat("x", 1025)},
+		"name too long": {Folder: "default", Updates: []*bep.FileDownloadProgressUpdate{{
+			Name: strings.Repeat("x", 32768),
+		}}},
+		"negative block index": {Folder: "default", Updates: []*bep.FileDownloadProgressUpdate{{
+			Name: "file", BlockIndexes: []int32{-1},
+		}}},
+		"negative block size": {Folder: "default", Updates: []*bep.FileDownloadProgressUpdate{{
+			Name: "file", BlockSize: -1,
+		}}},
+		"too many version counters": {Folder: "default", Updates: []*bep.FileDownloadProgressUpdate{{
+			Name:    "file",
+			Version: &bep.Vector{Counters: make([]*bep.Counter, 1025)},
+		}}},
+	}
+	buf := new(bytes.Buffer)
+	c := &rawConnection{
+		cr:          &countingReader{Reader: buf},
+		cw:          &countingWriter{Writer: buf},
+		compression: CompressionNever,
+	}
+	read := func(t *testing.T, msg proto.Message) (proto.Message, error) {
+		t.Helper()
+		buf.Reset()
+		if err := c.writeMessage(msg); err != nil {
+			t.Fatal(err)
+		}
+		return c.readMessage(make([]byte, 4))
+	}
+	if _, err := read(t, valid); err != nil {
+		t.Errorf("unexpected error reading valid DownloadProgress: %v", err)
+	}
+	for name, msg := range invalid {
+		if _, err := read(t, msg); err == nil {
+			t.Errorf("%s: expected error, got nil", name)
+		} else if !strings.Contains(err.Error(), "validating message:") {
+			// The rejection must come from the inline checks in
+			// readMessageAfterHeader, not from protovalidate.
+			t.Errorf("%s: expected inline validation error, got %v", name, err)
+		}
+	}
+}
+
+func TestRequestInlineValidation(t *testing.T) {
+	// Request messages skip the generic protovalidate.Validate; the
+	// constraints from proto/bep/bep.proto are enforced by the inline
+	// checks in dispatcherLoop instead. Each invalid request must
+	// terminate the dispatcher loop with a protocol error, while a
+	// valid request is answered.
+	invalid := map[string]*bep.Request{
+		"negative id":       {Id: -1, Name: "valid", Size: 1024, Hash: make([]byte, 32)},
+		"folder too long":   {Id: 1, Folder: strings.Repeat("x", 1025), Name: "valid", Size: 1024, Hash: make([]byte, 32)},
+		"name too long":     {Id: 1, Name: strings.Repeat("x", 32768), Size: 1024, Hash: make([]byte, 32)},
+		"negative offset":   {Id: 1, Name: "valid", Offset: -1, Size: 1024, Hash: make([]byte, 32)},
+		"negative block_no": {Id: 1, Name: "valid", Size: 1024, Hash: make([]byte, 32), BlockNo: -1},
+		"short hash":        {Id: 1, Name: "valid", Size: 1024, Hash: []byte{42}},
+		"missing hash":      {Id: 1, Name: "valid", Size: 1024},
+		"31-byte hash":      {Id: 1, Name: "valid", Size: 1024, Hash: make([]byte, 31)},
+	}
+	for name, req := range invalid {
+		t.Run(name, func(t *testing.T) {
+			m := newTestModel()
+			rw := testutil.NewBlockingRW()
+			c := getRawConnection(NewConnection(c0ID, rw, &testutil.NoopRW{}, testutil.NoopCloser{}, m, new(mockedConnectionInfo), CompressionAlways, testKeyGen))
+			c.Start()
+			defer closeAndWait(c, rw)
+
+			c.inbox <- &bep.ClusterConfig{}
+			c.inbox <- req
+
+			select {
+			case <-c.dispatcherLoopStopped:
+			case <-time.After(time.Second):
+				t.Fatal("timed out before dispatcher loop terminated")
+			}
+
+			err := m.closedError()
+			if err == nil {
+				t.Fatal("expected connection to be closed with an error")
+			}
+			if !strings.Contains(err.Error(), "protocol error") {
+				t.Errorf("expected a protocol error, got %v", err)
+			}
+		})
+	}
+
+	// A valid request (32-byte hash) and a 48-byte hash (encrypted
+	// blocks) must both be answered.
+	for _, hashLen := range []int{32, 48} {
+		m := newTestModel()
+		rw := testutil.NewBlockingRW()
+		c := getRawConnection(NewConnection(c0ID, rw, &testutil.NoopRW{}, testutil.NoopCloser{}, m, new(mockedConnectionInfo), CompressionAlways, testKeyGen))
+		c.Start()
+		defer closeAndWait(c, rw)
+
+		c.inbox <- &bep.ClusterConfig{}
+		c.inbox <- &bep.Request{
+			Id:   1,
+			Name: "valid",
+			Size: 1024,
+			Hash: make([]byte, hashLen),
+		}
+
+		select {
+		case res := <-c.outbox:
+			if msg, ok := res.msg.(*bep.Response); !ok || msg.Id != 1 {
+				t.Errorf("bad response %#v", msg)
+			}
+		case <-c.dispatcherLoopStopped:
+			t.Fatalf("dispatcher loop terminated, expected %d-byte hash request to be accepted", hashLen)
+		case <-time.After(time.Second):
+			t.Fatalf("timed out waiting for response to %d-byte hash request", hashLen)
+		}
+	}
+}
+
 func TestLZ4Compression(t *testing.T) {
 	for i := range 10 {
 		dataLen := 150 + rand.Intn(150)
@@ -650,7 +781,7 @@ func TestRequestMaxSize(t *testing.T) {
 				Id:   1,
 				Name: "valid",
 				Size: MaxRequestSize,
-				Hash: []byte{42},
+				Hash: make([]byte, 32),
 			}
 
 			res := <-c.outbox
@@ -698,7 +829,7 @@ func TestRequestZeroSize(t *testing.T) {
 		Id:   1,
 		Name: "valid",
 		Size: 0,
-		Hash: []byte{42},
+		Hash: make([]byte, 32),
 	}
 
 	select {

@@ -193,16 +193,6 @@ func (s *folderDB) Update(device protocol.DeviceID, fs []protocol.FileInfo, opti
 		}
 	}
 
-	//nolint:sqlclosecheck
-	insertFileStmt, err := txp.Preparex(`
-		INSERT OR REPLACE INTO files (device_idx, remote_sequence, type, modified, size, deleted, local_flags, blocklist_hash, name_idx, version_idx, num_blocks)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		RETURNING sequence
-	`)
-	if err != nil {
-		return wrap(err, "prepare insert file")
-	}
-
 	// Fileinfo, blocklist and block rows are inserted in multi-row
 	// batches instead of one Exec per file: the statement text is
 	// cached per row count in txp (same pattern as
@@ -219,11 +209,27 @@ func (s *folderDB) Update(device protocol.DeviceID, fs []protocol.FileInfo, opti
 	// (sequence S1) would be inserted only after the REPLACE of
 	// the second version already removed S1, and the deferred FK
 	// check would fail at commit. The seen map tracks the names
-	// with a fileinfo row still pending; names whose fileinfo was
+	// with a files row still pending; names whose files row was
 	// already flushed need no guard. Blocklists (INSERT OR IGNORE,
 	// no FK) and blocks (no FK on blocklist_hash) have no such
 	// hazard, but they flush together with the fileinfos.
+	//
+	// The files rows themselves are inserted in a multi-row batch
+	// in flush, instead of one Get per file: the local sequence of
+	// each file is only known after the RETURNING, so the fileinfo
+	// marshal and the recalc (which reads the files table) also
+	// happen in flush, after the files insert. A pending row holds
+	// the FileInfo (with Blocks already cleared, as the fileinfo
+	// marshal expects) plus the files columns that cannot be
+	// derived from it at flush time; the remote sequence is
+	// f.Sequence for remote files, nil for local ones.
 	const updateBatchRows = 100
+	pendingFiles := make([]struct {
+		f          protocol.FileInfo
+		nameIdx    int64
+		versionIdx int64
+		numBlocks  int
+	}, 0, updateBatchRows)
 	fiRows := make([]struct {
 		seq int64
 		buf []byte
@@ -242,6 +248,97 @@ func (s *folderDB) Update(device protocol.DeviceID, fs []protocol.FileInfo, opti
 	seen := make(map[string]struct{}, len(fs))
 	blkArgs := make([]any, 0, updateBatchRows*5)
 	flush := func() error {
+		if len(pendingFiles) > 0 {
+			n := len(pendingFiles)
+			sqlStr, ok := txp.insertFilesSQL[n]
+			if !ok {
+				var sb strings.Builder
+				sb.WriteString("INSERT OR REPLACE INTO files (device_idx, remote_sequence, type, modified, size, deleted, local_flags, blocklist_hash, name_idx, version_idx, num_blocks) VALUES ")
+				for i := range n {
+					if i > 0 {
+						sb.WriteString(", ")
+					}
+					sb.WriteString("(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+				}
+				sb.WriteString(" RETURNING sequence, name_idx")
+				sqlStr = sb.String()
+				if txp.insertFilesSQL == nil {
+					txp.insertFilesSQL = make(map[int]string)
+				}
+				txp.insertFilesSQL[n] = sqlStr
+			}
+			args := txp.insertFilesArgs[:0]
+			if cap(args) < n*11 {
+				// Pre-size the buffer: growing it by append would
+				// allocate ~2x the final size in transient garbage
+				// on every Update call.
+				args = make([]any, 0, n*11)
+			}
+			for _, p := range pendingFiles {
+				var remoteSeq any
+				if device != protocol.LocalDeviceID {
+					remoteSeq = p.f.Sequence
+				}
+				args = append(args, deviceIdx, remoteSeq, p.f.Type, p.f.ModTime().UnixNano(), p.f.Size, p.f.IsDeleted(), p.f.LocalFlags, p.f.BlocksHash, p.nameIdx, p.versionIdx, p.numBlocks)
+			}
+			txp.insertFilesArgs = args
+			//nolint:sqlclosecheck
+			stmt, err := txp.Preparex(sqlStr)
+			if err != nil {
+				return wrap(err, "prepare insert files")
+			}
+			rows, err := stmt.Queryx(args...)
+			if err != nil {
+				return wrap(err, "insert files")
+			}
+			// The RETURNING order is not relied on: name_idx
+			// values are distinct within a pending batch (the
+			// seen guard flushes on a repeated name), so the map
+			// below is unambiguous.
+			seqByNameIdx := make(map[int64]int64, n)
+			for rows.Next() {
+				var seq, nameIdx int64
+				if err := rows.Scan(&seq, &nameIdx); err != nil {
+					rows.Close()
+					return wrap(err, "insert files")
+				}
+				seqByNameIdx[nameIdx] = seq
+			}
+			if err := rows.Err(); err != nil {
+				rows.Close()
+				return wrap(err, "insert files")
+			}
+			rows.Close()
+			// The local fileinfo embeds f.Sequence = localSeq,
+			// only known after the RETURNING above, and the
+			// recalc reads the files table, so both happen here,
+			// after the files insert. The fileinfo rows are
+			// still inserted in batch below, together with the
+			// blocklists and blocks.
+			for _, p := range pendingFiles {
+				localSeq, ok := seqByNameIdx[p.nameIdx]
+				if !ok {
+					return fmt.Errorf("missing sequence for name index %d", p.nameIdx)
+				}
+				if device == protocol.LocalDeviceID {
+					p.f.Sequence = localSeq
+				}
+				bs, err := proto.Marshal(p.f.ToWire(true))
+				if err != nil {
+					return wrap(err, "marshal fileinfo")
+				}
+				fiRows = append(fiRows, struct {
+					seq int64
+					buf []byte
+				}{localSeq, bs})
+			}
+			for _, p := range pendingFiles {
+				if err := s.recalcGlobalForFile(txp, p.f.Name); err != nil {
+					return wrap(err)
+				}
+			}
+			pendingFiles = pendingFiles[:0]
+		}
 		if len(fiRows) > 0 {
 			n := len(fiRows)
 			sqlStr, ok := txp.insertFileInfoSQL[n]
@@ -360,25 +457,21 @@ func (s *folderDB) Update(device protocol.DeviceID, fs []protocol.FileInfo, opti
 				return err
 			}
 		}
-		var blockshash *[]byte
 		if len(f.Blocks) > 0 {
 			f.BlocksHash = protocol.BlocksHash(f.Blocks)
-			blockshash = &f.BlocksHash
 		} else {
 			f.BlocksHash = nil
 		}
 
-		// Insert the file.
-		//
-		// If it is a remote file, set remote_sequence otherwise leave it at
-		// null. Returns the new local sequence.
-		var remoteSeq *int64
+		// Reject a repeated remote sequence inside this batch
+		// (consecutive files; the pre-check above covers the
+		// cross-batch case). The files row itself is only
+		// inserted in flush, below.
 		if device != protocol.LocalDeviceID {
 			if i > 0 && f.Sequence == prevRemoteSeq {
 				return fmt.Errorf("duplicate remote sequence number %d", prevRemoteSeq)
 			}
 			prevRemoteSeq = f.Sequence
-			remoteSeq = &f.Sequence
 		}
 
 		nameIdx, ok := nameIdxs[f.Name]
@@ -391,15 +484,12 @@ func (s *folderDB) Update(device protocol.DeviceID, fs []protocol.FileInfo, opti
 			return fmt.Errorf("missing version index for %q", versionStrs[i])
 		}
 
-		var localSeq int64
 		// num_blocks is len(f.Blocks) for local and remote files alike:
 		// the FileInfo is complete here, so this is also correct for
 		// remote-origin files, whose blocks never enter the blocks
 		// table. f.Blocks is still intact at this point; it is cleared
 		// below, after the blocklist has been marshalled.
-		if err := insertFileStmt.Get(&localSeq, deviceIdx, remoteSeq, f.Type, f.ModTime().UnixNano(), f.Size, f.IsDeleted(), f.LocalFlags, blockshash, nameIdx, versionIdx, len(f.Blocks)); err != nil {
-			return wrap(err, "insert file")
-		}
+		numBlocks := len(f.Blocks)
 
 		if len(f.Blocks) > 0 {
 			// Indirect the block list, reusing a pooled wire slice (and
@@ -445,27 +535,19 @@ func (s *folderDB) Update(device protocol.DeviceID, fs []protocol.FileInfo, opti
 			f.Blocks = nil
 		}
 
-		// Buffer the fileinfo for the batched insert (its sequence
-		// is the one just returned by the files insert above).
-		if device == protocol.LocalDeviceID {
-			f.Sequence = localSeq
-		}
-		bs, err := proto.Marshal(f.ToWire(true))
-		if err != nil {
-			return wrap(err, "marshal fileinfo")
-		}
-		fiRows = append(fiRows, struct {
-			seq int64
-			buf []byte
-		}{localSeq, bs})
+		// Buffer the files row for the batched insert in flush:
+		// the local sequence is only known after the RETURNING
+		// there, so the fileinfo marshal and the recalc move to
+		// flush as well.
+		pendingFiles = append(pendingFiles, struct {
+			f          protocol.FileInfo
+			nameIdx    int64
+			versionIdx int64
+			numBlocks  int
+		}{f, nameIdx, versionIdx, numBlocks})
 		seen[f.Name] = struct{}{}
 
-		// Update global and need
-		if err := s.recalcGlobalForFile(txp, f.Name); err != nil {
-			return wrap(err)
-		}
-
-		if len(fiRows) >= updateBatchRows || len(blRows) >= updateBatchRows || len(blkRows) >= updateBatchRows {
+		if len(pendingFiles) >= updateBatchRows || len(blRows) >= updateBatchRows || len(blkRows) >= updateBatchRows {
 			if err := flush(); err != nil {
 				return err
 			}

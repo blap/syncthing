@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/user"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -236,6 +237,10 @@ func (f *BasicFilesystem) DirNames(name string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
+
+	// Walk documents lexical order, and Readdirnames returns
+	// directory order; sort so the order is deterministic.
+	sort.Strings(names)
 
 	return names, nil
 }

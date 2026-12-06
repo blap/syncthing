@@ -52,8 +52,13 @@ func (s *sentFolderDownloadState) update(pullers []*sharedPullerState) []protoco
 		if !ok {
 			// Only send an update if the file actually has some blocks.
 			if len(pullerBlockIndexes) > 0 {
+				// Copy on first sight: Available() returns the puller's
+				// live slice, and the appends below would otherwise
+				// write into its backing array. The copy has cap ==
+				// len, so later appends reallocate and never touch
+				// the puller's slice again.
 				s.files[name] = &sentFolderFileDownloadState{
-					blockIndexes: pullerBlockIndexes,
+					blockIndexes: append([]int(nil), pullerBlockIndexes...),
 					updated:      pullerBlockIndexesUpdated,
 					version:      pullerVersion,
 					created:      pullerCreated,
@@ -94,7 +99,11 @@ func (s *sentFolderDownloadState) update(pullers []*sharedPullerState) []protoco
 					BlockIndexes: pullerBlockIndexes,
 					BlockSize:    pullerBlockSize,
 				})
-			localFile.blockIndexes = pullerBlockIndexes
+			// Copy, as on first sight above: Available() returns
+			// the puller's live slice, and the appends on the
+			// next update would otherwise write into its
+			// backing array.
+			localFile.blockIndexes = append([]int(nil), pullerBlockIndexes...)
 			localFile.updated = pullerBlockIndexesUpdated
 			localFile.version = pullerVersion
 			localFile.created = pullerCreated

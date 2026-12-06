@@ -17,6 +17,7 @@ import (
 	"os"
 	"os/user"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -360,6 +361,10 @@ func (fs *fakeFS) DirNames(name string) ([]string, error) {
 	for _, child := range entry.children {
 		names = append(names, child.name)
 	}
+
+	// Map iteration order is random; Walk documents lexical order,
+	// so sort to match BasicFilesystem.DirNames.
+	sort.Strings(names)
 
 	return names, nil
 }

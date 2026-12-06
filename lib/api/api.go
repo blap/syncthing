@@ -968,7 +968,18 @@ func getPagingParams(qs url.Values) (int, int) {
 	// int64 is load-bearing: maxPagingParam/perpage + 1 overflows
 	// int32 when perpage == 1 (2^31), which would cap every page
 	// down to a negative number on 32-bit builds.
-	if maxPage := int64(maxPagingParam)/int64(perpage) + 1; int64(page) > maxPage {
+	//
+	// maxPage itself is capped at maxPagingParam first: with
+	// perpage == 1, maxPage is 2^31, and int(2^31) wraps to a
+	// negative number on 32-bit builds, which would be echoed as
+	// a negative page in the JSON response. (Unreachable with the
+	// per-value cap above, which already bounds page to
+	// maxPagingParam, but the invariant must not depend on it.)
+	maxPage := int64(maxPagingParam)/int64(perpage) + 1
+	if maxPage > maxPagingParam {
+		maxPage = maxPagingParam
+	}
+	if int64(page) > maxPage {
 		page = int(maxPage)
 	}
 	return page, perpage
@@ -1607,6 +1618,7 @@ func (s *service) getEventSub(mask events.EventType) events.BufferedSubscription
 	if s.eventSubsRaw == nil {
 		// Service built without New (tests); the seeded default/disk
 		// subscriptions have no raw subscription to unsubscribe.
+		s.eventSubs = make(map[events.EventType]events.BufferedSubscription)
 		s.eventSubsRaw = make(map[events.EventType]events.Subscription)
 		s.eventSubsLastUsed = make(map[events.EventType]time.Time)
 	}

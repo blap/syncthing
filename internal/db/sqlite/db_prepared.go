@@ -31,6 +31,13 @@ type txPreparedStmts struct {
 	insertFileInfoArgs  []any
 	insertBlockListSQL  map[int]string
 	insertBlockListArgs []any
+
+	// insertFilesSQL caches the multi-row INSERT statement text
+	// used by the batched files insert in Update, keyed by the
+	// number of rows in the batch; insertFilesArgs is the reusable
+	// argument buffer for that insert.
+	insertFilesSQL  map[int]string
+	insertFilesArgs []any
 }
 
 func (p *txPreparedStmts) Preparex(query string) (*sqlx.Stmt, error) {

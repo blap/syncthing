@@ -134,8 +134,13 @@ func TestJsonFileInfoGolden(t *testing.T) {
 				// the name of the type whose MarshalJSON failed, so
 				// the wrapped text differs: "time.Time" for the
 				// struct path, "api.jsonFileInfo" for the manual
-				// path. Compare the underlying error text.
-				const yearErr = "Time.MarshalJSON: year outside of range [0,9999]"
+				// path. Compare only the stable core of the
+				// underlying error text: Go 1.27's encoding/json
+				// wraps the nested time.Time error without the
+				// "Time.MarshalJSON: " prefix (the manual path
+				// still carries it), so the full prefix is not a
+				// stable comparison across Go versions.
+				const yearErr = "year outside of range [0,9999]"
 				if !strings.Contains(wantErr.Error(), yearErr) || !strings.Contains(gotErr.Error(), yearErr) {
 					t.Fatalf("error text mismatch: old=%v new=%v", wantErr, gotErr)
 				}

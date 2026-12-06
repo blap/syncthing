@@ -27,6 +27,7 @@ import (
 
 	"buf.build/go/protovalidate"
 	lz4 "github.com/pierrec/lz4/v4"
+	"github.com/prometheus/client_golang/prometheus"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/syncthing/syncthing/internal/gen/bep"
@@ -176,6 +177,14 @@ type rawConnection struct {
 	cw     *countingWriter
 	closer io.Closer // Closing the underlying connection and thus cr and cw
 
+	// Cached prometheus children for this device, filled in by
+	// newRawConnection (1x per connection). Nil when built directly
+	// (tests): the call sites fall back to WithLabelValues then.
+	metricSentMessages          prometheus.Counter
+	metricSentUncompressedBytes prometheus.Counter
+	metricRecvMessages          prometheus.Counter
+	metricRecvDecompressedBytes prometheus.Counter
+
 	awaitingMut sync.Mutex // Protects awaiting and nextID.
 	awaiting    map[int]chan asyncResult
 	nextID      int
@@ -247,25 +256,31 @@ func newRawConnection(deviceID DeviceID, reader io.Reader, writer io.Writer, clo
 	cr := &countingReader{Reader: reader, idString: idString}
 	cw := &countingWriter{Writer: writer, idString: idString}
 	registerDeviceMetrics(idString)
+	cr.recvBytes = metricDeviceRecvBytes.WithLabelValues(idString)
+	cw.sentBytes = metricDeviceSentBytes.WithLabelValues(idString)
 
 	return &rawConnection{
-		ConnectionInfo:        connInfo,
-		deviceID:              deviceID,
-		idString:              deviceID.String(),
-		model:                 receiver,
-		started:               make(chan struct{}),
-		cr:                    cr,
-		cw:                    cw,
-		closer:                closer,
-		awaiting:              make(map[int]chan asyncResult),
-		inbox:                 make(chan proto.Message),
-		outbox:                make(chan asyncMessage),
-		closeBox:              make(chan asyncMessage),
-		clusterConfigBox:      make(chan *ClusterConfig),
-		dispatcherLoopStopped: make(chan struct{}),
-		closed:                make(chan struct{}),
-		compression:           compress,
-		loopWG:                sync.WaitGroup{},
+		ConnectionInfo:              connInfo,
+		deviceID:                    deviceID,
+		idString:                    deviceID.String(),
+		model:                       receiver,
+		started:                     make(chan struct{}),
+		cr:                          cr,
+		cw:                          cw,
+		closer:                      closer,
+		metricSentMessages:          metricDeviceSentMessages.WithLabelValues(idString),
+		metricSentUncompressedBytes: metricDeviceSentUncompressedBytes.WithLabelValues(idString),
+		metricRecvMessages:          metricDeviceRecvMessages.WithLabelValues(idString),
+		metricRecvDecompressedBytes: metricDeviceRecvDecompressedBytes.WithLabelValues(idString),
+		awaiting:                    make(map[int]chan asyncResult),
+		inbox:                       make(chan proto.Message),
+		outbox:                      make(chan asyncMessage),
+		closeBox:                    make(chan asyncMessage),
+		clusterConfigBox:            make(chan *ClusterConfig),
+		dispatcherLoopStopped:       make(chan struct{}),
+		closed:                      make(chan struct{}),
+		compression:                 compress,
+		loopWG:                      sync.WaitGroup{},
 	}
 }
 
@@ -372,6 +387,11 @@ func (c *rawConnection) Request(ctx context.Context, req *Request) ([]byte, erro
 	req.ID = id
 	ok := c.send(ctx, req.toWire(), nil)
 	if !ok {
+		// The request never went out: drop the awaiting entry, or
+		// it leaks until a (never coming) response or the close.
+		c.awaitingMut.Lock()
+		delete(c.awaiting, id)
+		c.awaitingMut.Unlock()
 		return nil, ErrClosed
 	}
 
@@ -382,6 +402,14 @@ func (c *rawConnection) Request(ctx context.Context, req *Request) ([]byte, erro
 		}
 		return res.val, res.err
 	case <-ctx.Done():
+		// The request was cancelled while waiting: drop the
+		// awaiting entry. Safe against handleResponse (it deletes
+		// under the same lock before sending) and internalClose
+		// (it only closes what is still in the map); a late
+		// response then finds nothing and is dropped.
+		c.awaitingMut.Lock()
+		delete(c.awaiting, id)
+		c.awaitingMut.Unlock()
 		return nil, ctx.Err()
 	}
 }
@@ -443,7 +471,11 @@ func (c *rawConnection) dispatcherLoop() (err error) {
 			return ErrClosed
 		}
 
-		metricDeviceRecvMessages.WithLabelValues(c.idString).Inc()
+		if c.metricRecvMessages != nil {
+			c.metricRecvMessages.Inc()
+		} else {
+			metricDeviceRecvMessages.WithLabelValues(c.idString).Inc()
+		}
 
 		var err error
 		// messageContext is only needed for the debug log below and for
@@ -605,7 +637,11 @@ func (c *rawConnection) readMessageAfterHeader(hdr *bep.Header, fourByteBuf []by
 
 	// ... and is then unmarshalled
 
-	metricDeviceRecvDecompressedBytes.WithLabelValues(c.idString).Add(float64(4 + len(buf)))
+	if c.metricRecvDecompressedBytes != nil {
+		c.metricRecvDecompressedBytes.Add(float64(4 + len(buf)))
+	} else {
+		metricDeviceRecvDecompressedBytes.WithLabelValues(c.idString).Add(float64(4 + len(buf)))
+	}
 
 	msg, err := newMessage(hdr.Type)
 	if err != nil {
@@ -621,19 +657,36 @@ func (c *rawConnection) readMessageAfterHeader(hdr *bep.Header, fourByteBuf []by
 	// checkIndexConsistency in dispatcherLoop plus the cheap inline
 	// checks below, which cover what checkFileInfoConsistency does not:
 	// block hash length (32 bytes plaintext, 48 bytes encrypted),
-	// file name length (max 32767 per proto/bep/bep.proto) and
-	// non-negative file size. All other message types still go through
-	// protovalidate.Validate.
+	// file name length (max 32767 per proto/bep/bep.proto),
+	// non-negative file size, folder length (max 1024), non-negative
+	// last/prev sequence and non-negative file sequence. All other
+	// message types still go through protovalidate.Validate.
 	isIndex := false
 	var files []*bep.FileInfo
+	var folder string
+	var lastSeq, prevSeq int64
 	switch m := msg.(type) {
 	case *bep.Index:
 		files, isIndex = m.Files, true
+		folder, lastSeq = m.Folder, m.LastSequence
 	case *bep.IndexUpdate:
 		files, isIndex = m.Files, true
+		folder, lastSeq, prevSeq = m.Folder, m.LastSequence, m.PrevSequence
 	}
 	if isIndex {
+		if len(folder) > 1024 {
+			return nil, fmt.Errorf("validating message: folder name exceeds maximum length 1024")
+		}
+		if lastSeq < 0 {
+			return nil, fmt.Errorf("validating message: last sequence %d is negative", lastSeq)
+		}
+		if prevSeq < 0 {
+			return nil, fmt.Errorf("validating message: prev sequence %d is negative", prevSeq)
+		}
 		for _, f := range files {
+			if f.Sequence < 0 {
+				return nil, fmt.Errorf("validating message: file sequence %d is negative", f.Sequence)
+			}
 			if len(f.Name) > 32767 {
 				return nil, fmt.Errorf("validating message: file name exceeds maximum length 32767")
 			}
@@ -679,7 +732,11 @@ func (c *rawConnection) readHeader(fourByteBuf []byte) (*bep.Header, error) {
 		return nil, fmt.Errorf("unmarshalling header: %w", err)
 	}
 
-	metricDeviceRecvDecompressedBytes.WithLabelValues(c.idString).Add(float64(2 + len(buf)))
+	if c.metricRecvDecompressedBytes != nil {
+		c.metricRecvDecompressedBytes.Add(float64(2 + len(buf)))
+	} else {
+		metricDeviceRecvDecompressedBytes.WithLabelValues(c.idString).Add(float64(2 + len(buf)))
+	}
 
 	return &hdr, nil
 }
@@ -904,7 +961,11 @@ func (c *rawConnection) writeMessage(msg proto.Message) error {
 	}
 
 	defer func() {
-		metricDeviceSentMessages.WithLabelValues(c.idString).Inc()
+		if c.metricSentMessages != nil {
+			c.metricSentMessages.Inc()
+		} else {
+			metricDeviceSentMessages.WithLabelValues(c.idString).Inc()
+		}
 	}()
 
 	// Inline wire size of Index and IndexUpdate messages, avoiding the
@@ -1093,7 +1154,11 @@ func (c *rawConnection) writeMessage(msg proto.Message) error {
 		}
 	}
 
-	metricDeviceSentUncompressedBytes.WithLabelValues(c.idString).Add(float64(totSize))
+	if c.metricSentUncompressedBytes != nil {
+		c.metricSentUncompressedBytes.Add(float64(totSize))
+	} else {
+		metricDeviceSentUncompressedBytes.WithLabelValues(c.idString).Add(float64(totSize))
+	}
 
 	// Header length
 	binary.BigEndian.PutUint16(buf, uint16(hdrSize))
@@ -1151,7 +1216,11 @@ func (c *rawConnection) writeCompressedMessage(msg proto.Message, marshaled []by
 	// Count the uncompressed bytes only once compression has succeeded.
 	// On failure the caller falls back to sending uncompressed and counts
 	// the message there, so counting here too would count it twice.
-	metricDeviceSentUncompressedBytes.WithLabelValues(c.idString).Add(float64(cOverhead + len(marshaled)))
+	if c.metricSentUncompressedBytes != nil {
+		c.metricSentUncompressedBytes.Add(float64(cOverhead + len(marshaled)))
+	} else {
+		metricDeviceSentUncompressedBytes.WithLabelValues(c.idString).Add(float64(cOverhead + len(marshaled)))
+	}
 
 	// Header length
 	binary.BigEndian.PutUint16(buf, uint16(hdrSize))
@@ -1239,6 +1308,11 @@ func (c *rawConnection) shouldCompressMessage(msg proto.Message) bool {
 // BEP message is sent before terminating the actual connection. The error
 // argument specifies the reason for closing the connection.
 func (c *rawConnection) Close(err error) {
+	if err == nil {
+		// A nil reason would panic below (err.Error() on a nil
+		// interface) when building the Close message.
+		err = ErrClosed
+	}
 	c.sendCloseOnce.Do(func() {
 		done := make(chan struct{})
 		timeout := time.NewTimer(CloseTimeout)

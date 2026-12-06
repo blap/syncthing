@@ -79,3 +79,33 @@ func TestIndexIDs(t *testing.T) {
 		}
 	})
 }
+
+// TestGetIndexIDReturnsDBErrors is a regression test: GetIndexID used
+// to swallow real database errors for remote devices and return
+// (0, nil), while the local path returned the error.
+func TestGetIndexIDReturnsDBErrors(t *testing.T) {
+	t.Parallel()
+
+	db, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	remote := protocol.DeviceID{42}
+	if err := db.SetIndexID(folderID, remote, protocol.NewIndexID()); err != nil {
+		t.Fatal(err)
+	}
+	fdb, err := db.getFolderDB(folderID, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Close the underlying SQL DB; both paths must now report the error.
+	if err := fdb.sql.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fdb.GetIndexID(remote); err == nil {
+		t.Fatal("remote GetIndexID should return the database error, got nil")
+	}
+	if _, err := fdb.GetIndexID(protocol.LocalDeviceID); err == nil {
+		t.Fatal("local GetIndexID should return the database error, got nil")
+	}
+}

@@ -139,28 +139,163 @@ func (s *folderDB) Update(device protocol.DeviceID, fs []protocol.FileInfo, opti
 		return wrap(err, "prepare insert file")
 	}
 
-	//nolint:sqlclosecheck
-	insertFileInfoStmt, err := txp.Preparex(`
-		INSERT INTO fileinfos (sequence, fiprotobuf)
-		VALUES (?, ?)
-	`)
-	if err != nil {
-		return wrap(err, "prepare insert fileinfo")
-	}
-
-	//nolint:sqlclosecheck
-	insertBlockListStmt, err := txp.Preparex(`
-		INSERT OR IGNORE INTO blocklists (blocklist_hash, blprotobuf)
-		VALUES (?, ?)
-	`)
-	if err != nil {
-		return wrap(err, "prepare insert blocklist")
+	// Fileinfo, blocklist and block rows are inserted in multi-row
+	// batches instead of one Exec per file: the statement text is
+	// cached per row count in txp (same pattern as
+	// insertBlocksBatch) and the argument buffers are reused across
+	// flushes. A batch holds at most updateBatchRows rows; blocks
+	// are chunked again inside flush because a single file may
+	// contribute more than a batch of blocks on its own.
+	//
+	// The fileinfo INSERT has a deferred foreign key to
+	// files(sequence), and the files INSERT OR REPLACE deletes the
+	// previous row for the same name (cascading to its fileinfo).
+	// So a name that repeats inside one pending batch must flush
+	// the batch first: otherwise the fileinfo of the first version
+	// (sequence S1) would be inserted only after the REPLACE of
+	// the second version already removed S1, and the deferred FK
+	// check would fail at commit. The seen map tracks the names
+	// with a fileinfo row still pending; names whose fileinfo was
+	// already flushed need no guard. Blocklists (INSERT OR IGNORE,
+	// no FK) and blocks (no FK on blocklist_hash) have no such
+	// hazard, but they flush together with the fileinfos.
+	const updateBatchRows = 100
+	fiRows := make([]struct {
+		seq int64
+		buf []byte
+	}, 0, updateBatchRows)
+	blRows := make([]struct {
+		hash []byte
+		buf  []byte
+	}, 0, updateBatchRows)
+	blkRows := make([]struct {
+		hash     []byte
+		listHash []byte
+		idx      int
+		offset   int64
+		size     int
+	}, 0, updateBatchRows)
+	seen := make(map[string]struct{}, len(fs))
+	blkArgs := make([]any, 0, updateBatchRows*5)
+	flush := func() error {
+		if len(fiRows) > 0 {
+			n := len(fiRows)
+			sqlStr, ok := txp.insertFileInfoSQL[n]
+			if !ok {
+				var sb strings.Builder
+				sb.WriteString("INSERT INTO fileinfos (sequence, fiprotobuf) VALUES ")
+				for i := range n {
+					if i > 0 {
+						sb.WriteString(", ")
+					}
+					sb.WriteString("(?, ?)")
+				}
+				sqlStr = sb.String()
+				if txp.insertFileInfoSQL == nil {
+					txp.insertFileInfoSQL = make(map[int]string)
+				}
+				txp.insertFileInfoSQL[n] = sqlStr
+			}
+			args := txp.insertFileInfoArgs[:0]
+			for _, r := range fiRows {
+				args = append(args, r.seq, r.buf)
+			}
+			txp.insertFileInfoArgs = args
+			//nolint:sqlclosecheck
+			stmt, err := txp.Preparex(sqlStr)
+			if err != nil {
+				return wrap(err, "prepare insert fileinfo")
+			}
+			if _, err := stmt.Exec(args...); err != nil {
+				return wrap(err, "insert fileinfo")
+			}
+			fiRows = fiRows[:0]
+		}
+		if len(blRows) > 0 {
+			n := len(blRows)
+			sqlStr, ok := txp.insertBlockListSQL[n]
+			if !ok {
+				var sb strings.Builder
+				sb.WriteString("INSERT OR IGNORE INTO blocklists (blocklist_hash, blprotobuf) VALUES ")
+				for i := range n {
+					if i > 0 {
+						sb.WriteString(", ")
+					}
+					sb.WriteString("(?, ?)")
+				}
+				sqlStr = sb.String()
+				if txp.insertBlockListSQL == nil {
+					txp.insertBlockListSQL = make(map[int]string)
+				}
+				txp.insertBlockListSQL[n] = sqlStr
+			}
+			args := txp.insertBlockListArgs[:0]
+			for _, r := range blRows {
+				args = append(args, r.hash, r.buf)
+			}
+			txp.insertBlockListArgs = args
+			//nolint:sqlclosecheck
+			stmt, err := txp.Preparex(sqlStr)
+			if err != nil {
+				return wrap(err, "prepare insert blocklist")
+			}
+			if _, err := stmt.Exec(args...); err != nil {
+				return wrap(err, "insert blocklist")
+			}
+			blRows = blRows[:0]
+		}
+		if len(blkRows) > 0 {
+			for start := 0; start < len(blkRows); start += updateBatchRows {
+				end := min(start+updateBatchRows, len(blkRows))
+				n := end - start
+				sqlStr, ok := txp.insertBlocksSQL[n]
+				if !ok {
+					var sb strings.Builder
+					sb.WriteString("INSERT OR IGNORE INTO blocks (hash, blocklist_hash, idx, offset, size) VALUES ")
+					for i := range n {
+						if i > 0 {
+							sb.WriteString(", ")
+						}
+						sb.WriteString("(?, ?, ?, ?, ?)")
+					}
+					sqlStr = sb.String()
+					if txp.insertBlocksSQL == nil {
+						txp.insertBlocksSQL = make(map[int]string)
+					}
+					txp.insertBlocksSQL[n] = sqlStr
+				}
+				args := blkArgs[:0]
+				for _, r := range blkRows[start:end] {
+					args = append(args, r.hash, r.listHash, r.idx, r.offset, r.size)
+				}
+				blkArgs = args
+				//nolint:sqlclosecheck
+				stmt, err := txp.Preparex(sqlStr)
+				if err != nil {
+					return wrap(err, "prepare insert blocks")
+				}
+				if _, err := stmt.Exec(args...); err != nil {
+					return wrap(err, "insert blocks")
+				}
+			}
+			blkRows = blkRows[:0]
+		}
+		clear(seen)
+		return nil
 	}
 
 	var prevRemoteSeq int64
 	for i, f := range fs {
 		f.Name = osutil.NormalizedFilename(f.Name)
 
+		// Guard against the deferred-FK hazard above: a repeated
+		// name in the pending batch flushes it before the REPLACE
+		// for the new version removes the old sequence.
+		if _, dup := seen[f.Name]; dup {
+			if err := flush(); err != nil {
+				return err
+			}
+		}
 		var blockshash *[]byte
 		if len(f.Blocks) > 0 {
 			f.BlocksHash = protocol.BlocksHash(f.Blocks)
@@ -222,19 +357,32 @@ func (s *folderDB) Update(device protocol.DeviceID, fs []protocol.FileInfo, opti
 			if err != nil {
 				return wrap(err, "marshal blocklist")
 			}
-			if _, err := insertBlockListStmt.Exec(f.BlocksHash, bs); err != nil {
-				return wrap(err, "insert blocklist")
-			} else if device == protocol.LocalDeviceID && !options.SkipBlockIndex {
-				// Insert all blocks
-				if err := s.insertBlocksLocked(txp, f.BlocksHash, f.Blocks); err != nil {
-					return wrap(err, "insert blocks")
+			blRows = append(blRows, struct {
+				hash []byte
+				buf  []byte
+			}{f.BlocksHash, bs})
+			if device == protocol.LocalDeviceID && !options.SkipBlockIndex {
+				// Accumulate the blocks for the batched insert;
+				// idx restarts at 0 per file. The slices are
+				// retained only until the next flush, and f.Blocks
+				// is cleared below without invalidating them (it
+				// only zeroes the local range variable).
+				for i := range f.Blocks {
+					blkRows = append(blkRows, struct {
+						hash     []byte
+						listHash []byte
+						idx      int
+						offset   int64
+						size     int
+					}{f.Blocks[i].Hash, f.BlocksHash, i, f.Blocks[i].Offset, f.Blocks[i].Size})
 				}
 			}
 
 			f.Blocks = nil
 		}
 
-		// Insert the fileinfo
+		// Buffer the fileinfo for the batched insert (its sequence
+		// is the one just returned by the files insert above).
 		if device == protocol.LocalDeviceID {
 			f.Sequence = localSeq
 		}
@@ -242,14 +390,27 @@ func (s *folderDB) Update(device protocol.DeviceID, fs []protocol.FileInfo, opti
 		if err != nil {
 			return wrap(err, "marshal fileinfo")
 		}
-		if _, err := insertFileInfoStmt.Exec(localSeq, bs); err != nil {
-			return wrap(err, "insert fileinfo")
-		}
+		fiRows = append(fiRows, struct {
+			seq int64
+			buf []byte
+		}{localSeq, bs})
+		seen[f.Name] = struct{}{}
 
 		// Update global and need
 		if err := s.recalcGlobalForFile(txp, f.Name); err != nil {
 			return wrap(err)
 		}
+
+		if len(fiRows) >= updateBatchRows || len(blRows) >= updateBatchRows || len(blkRows) >= updateBatchRows {
+			if err := flush(); err != nil {
+				return err
+			}
+		}
+	}
+
+	// Flush any remaining batched rows before committing.
+	if err := flush(); err != nil {
+		return err
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -563,10 +724,9 @@ func (s *folderDB) recalcGlobalForFolder(txp *txPreparedStmts) error {
 func (s *folderDB) recalcGlobalForFile(txp *txPreparedStmts, file string) error {
 	//nolint:sqlclosecheck
 	selStmt, err := txp.Preparex(`
-		SELECT n.name, f.device_idx, f.sequence, f.modified, v.version, f.deleted, f.local_flags, n.idx FROM files f
+		SELECT f.device_idx, f.sequence, f.modified, v.version, f.deleted, f.local_flags, f.name_idx FROM files f
 		INNER JOIN file_versions v ON v.idx = f.version_idx
-		INNER JOIN file_names n ON n.idx = f.name_idx
-		WHERE n.name = ?
+		WHERE f.name_idx = (SELECT idx FROM file_names WHERE name = ?)
 	`)
 	if err != nil {
 		return wrap(err, "prepare select")
@@ -574,8 +734,12 @@ func (s *folderDB) recalcGlobalForFile(txp *txPreparedStmts, file string) error 
 	// Scan the rows manually instead of iterStructs[fileRow]: the
 	// dbVector field makes StructScan comparatively expensive here.
 	// The Scan arguments below are in exactly the SELECT column order
-	// above (name, device_idx, sequence, modified, version, deleted,
+	// above (device_idx, sequence, modified, version, deleted,
 	// local_flags, name_idx) — keep the SELECT and the Scan in sync.
+	// The file name itself is not selected: it is never used after
+	// the Scan (only NameIdx enters the UPDATE below), so the join
+	// against file_names is replaced by the scalar subquery in the
+	// WHERE clause.
 	//nolint:sqlclosecheck
 	rows, err := selStmt.Queryx(file)
 	if err != nil {
@@ -585,7 +749,7 @@ func (s *folderDB) recalcGlobalForFile(txp *txPreparedStmts, file string) error 
 	var es []fileRow
 	for rows.Next() {
 		var e fileRow
-		if err := rows.Scan(&e.Name, &e.DeviceIdx, &e.Sequence, &e.Modified, &e.Version, &e.Deleted, &e.LocalFlags, &e.NameIdx); err != nil {
+		if err := rows.Scan(&e.DeviceIdx, &e.Sequence, &e.Modified, &e.Version, &e.Deleted, &e.LocalFlags, &e.NameIdx); err != nil {
 			return wrap(err)
 		}
 		es = append(es, e)

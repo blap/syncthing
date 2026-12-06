@@ -21,7 +21,16 @@ type bufferPool struct {
 	misses atomic.Int64
 	pools  []sync.Pool
 	boxes  sync.Pool // recycled *[]byte boxes for the bucket pools
-	hits   []atomic.Int64
+	// Small buffers (cap 2048) live in boxes of their own, in a pool
+	// separate from boxes: a []byte stored directly in a sync.Pool
+	// costs one 24 B allocation per Put (boxing the slice header
+	// into the interface), so the 0/0 target needs the same box
+	// discipline as the bucket pools. smallBoxes only ever holds
+	// empty boxes; small only ever holds boxes filled with a
+	// 2048-byte buffer, so a box can never be checked out twice.
+	small      sync.Pool // recycled *[]byte boxes holding 2048-byte buffers
+	smallBoxes sync.Pool // recycled empty *[]byte boxes for the small pool
+	hits       []atomic.Int64
 }
 
 func newBufferPool() *bufferPool {
@@ -36,6 +45,26 @@ func (p *bufferPool) Get(size int) []byte {
 	if size > MaxBlockSize {
 		p.skips.Add(1)
 		return make([]byte, size)
+	}
+
+	// Small slices come from the dedicated small pool of 2048-byte
+	// buffers, never from the block buckets: handing out a 128 KiB
+	// block buffer for a few dozen bytes would waste it, and the
+	// small buffers are kept in a separate pool from the bucket
+	// carriers (boxes) so a buffer can never be checked out twice.
+	if size < MinBlockSize/64 {
+		if intf := p.small.Get(); intf != nil {
+			box := intf.(*[]byte)
+			// Copy the header out of the box before recycling it:
+			// the box must never alias a live buffer.
+			bs := *box
+			p.smallBoxes.Put(box)
+			return bs[:size]
+		}
+		p.misses.Add(1)
+		// No small buffer available: allocate a 2048-byte buffer
+		// (not just size) so it can be reused via the small pool.
+		return make([]byte, MinBlockSize/64)[:size]
 	}
 
 	// Try the fitting and all bigger pools
@@ -54,18 +83,30 @@ func (p *bufferPool) Get(size int) []byte {
 
 	p.misses.Add(1)
 
-	// All pools are empty, must allocate. For very small slices where we
-	// didn't have a block to reuse, just allocate a small slice instead of
-	// a large one. We won't be able to reuse it, but avoid some overhead.
-	if size < MinBlockSize/64 {
-		return make([]byte, size)
-	}
 	return make([]byte, BlockSizes[bkt])[:size]
 }
 
 // Put makes the given byte slice available again in the global pool.
 // You must only Put() slices that were returned by Get().
 func (p *bufferPool) Put(bs []byte) {
+	// Small buffers (cap 2048) go to the dedicated small pool, before
+	// the range check below would discard them for being smaller than
+	// MinBlockSize. The buffer travels in a box taken from the
+	// small-box pool (never the bucket boxes pool), same discipline
+	// as the bucket Put below.
+	if cap(bs) == MinBlockSize/64 {
+		p.puts.Add(1)
+		var box *[]byte
+		if intf := p.smallBoxes.Get(); intf != nil {
+			box = intf.(*[]byte)
+		} else {
+			box = new([]byte)
+		}
+		*box = bs
+		p.small.Put(box)
+		return
+	}
+
 	// Don't buffer slices outside of our pool range
 	if cap(bs) > MaxBlockSize || cap(bs) < MinBlockSize {
 		p.skips.Add(1)

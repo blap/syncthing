@@ -1409,3 +1409,92 @@ func genBlockHash(name string, seed, index int) []byte {
 	}
 	return bs[:]
 }
+
+// TestUpdateDuplicateNameInBatch is a regression test for the batched
+// fileinfo/blocklist/blocks inserts in Update: the fileinfo INSERT has
+// a deferred foreign key to files(sequence), and the files INSERT OR
+// REPLACE deletes the previous row for the same name. A name repeated
+// inside one Update batch must still complete with the last version
+// winning, both within one pending batch and across the 100-row flush
+// boundary.
+func TestUpdateDuplicateNameInBatch(t *testing.T) {
+	t.Parallel()
+
+	db, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	// Local: same name twice, second version newer.
+	f1 := genFile("dup", 1, 0)
+	f2 := genFile("dup", 1, 0)
+	f2.Version = f2.Version.Update(1)
+	f2.Size = 999
+	if err := db.Update(folderID, protocol.LocalDeviceID, []protocol.FileInfo{f1, f2}); err != nil {
+		t.Fatalf("local dup update: %v", err)
+	}
+	fi, ok, err := db.GetDeviceFile(folderID, protocol.LocalDeviceID, "dup")
+	if err != nil || !ok || fi.Size != 999 {
+		t.Fatalf("local dup get: err=%v ok=%v size=%d", err, ok, fi.Size)
+	}
+
+	// Remote: same name twice, distinct remote sequences.
+	r1 := genFile("dupr", 1, 201)
+	r2 := genFile("dupr", 1, 202)
+	r2.Version = r2.Version.Update(42)
+	r2.Size = 888
+	if err := db.Update(folderID, protocol.DeviceID{42}, []protocol.FileInfo{r1, r2}); err != nil {
+		t.Fatalf("remote dup update: %v", err)
+	}
+	fi, ok, err = db.GetDeviceFile(folderID, protocol.DeviceID{42}, "dupr")
+	if err != nil || !ok || fi.Size != 888 {
+		t.Fatalf("remote dup get: err=%v ok=%v size=%d", err, ok, fi.Size)
+	}
+
+	// Cross-chunk duplicates: a name repeated across the 100-row
+	// flush boundary (positions 0 and 250) and a pair inside one
+	// pending batch after a flush.
+	fs := make([]protocol.FileInfo, 0, 253)
+	for i := range 250 {
+		fs = append(fs, genFile("chunk"+itoa(i), 1, 0))
+	}
+	a := genFile("chunk0", 1, 0)
+	a.Version = a.Version.Update(1)
+	a.Size = 777
+	fs = append(fs, a)
+	b1 := genFile("chunkpair", 1, 0)
+	b2 := genFile("chunkpair", 1, 0)
+	b2.Version = b2.Version.Update(1)
+	b2.Size = 666
+	fs = append(fs, b1, b2)
+	if err := db.Update(folderID, protocol.LocalDeviceID, fs); err != nil {
+		t.Fatalf("chunked dup update: %v", err)
+	}
+	fi, ok, err = db.GetDeviceFile(folderID, protocol.LocalDeviceID, "chunk0")
+	if err != nil || !ok || fi.Size != 777 {
+		t.Fatalf("chunked dup chunk0: err=%v ok=%v size=%d", err, ok, fi.Size)
+	}
+	fi, ok, err = db.GetDeviceFile(folderID, protocol.LocalDeviceID, "chunkpair")
+	if err != nil || !ok || fi.Size != 666 {
+		t.Fatalf("chunked dup chunkpair: err=%v ok=%v size=%d", err, ok, fi.Size)
+	}
+}
+
+func itoa(i int) string {
+	if i == 0 {
+		return "0"
+	}
+	var buf [20]byte
+	pos := len(buf)
+	for i > 0 {
+		pos--
+		buf[pos] = byte('0' + i%10)
+		i /= 10
+	}
+	return string(buf[pos:])
+}

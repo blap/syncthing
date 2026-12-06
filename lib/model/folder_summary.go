@@ -387,7 +387,8 @@ func (c *folderSummaryService) sendSummary(ctx context.Context, folder string) {
 	metricFolderSummary.WithLabelValues(folder, metricScopeNeed, metricTypeDeleted).Set(float64(data.NeedDeletes))
 	metricFolderSummary.WithLabelValues(folder, metricScopeNeed, metricTypeBytes).Set(float64(data.NeedBytes))
 
-	for _, devCfg := range c.cfg.Folders()[folder].Devices {
+	fcfg, _ := c.cfg.Folder(folder)
+	for _, devCfg := range fcfg.Devices {
 		select {
 		case <-ctx.Done():
 			return

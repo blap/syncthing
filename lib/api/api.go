@@ -592,6 +592,16 @@ func corsMiddleware(next http.Handler, allowFrameLoading bool) http.Handler {
 	// of the chain (hence added at the end).
 	//
 	// See https://www.w3.org/TR/cors/ for details.
+	//
+	// The constant headers below are assigned as pre-allocated slices
+	// instead of via Header().Set, which allocates per call. The slices
+	// are created once, when the middleware is built, and shared by all
+	// requests; they must never be mutated. The keys are the canonical
+	// MIME header spellings, so a later Set on the same logical key
+	// updates this entry instead of creating a duplicate.
+	xFrameOptions := []string{"SAMEORIGIN"}
+	xXSSProtection := []string{"1; mode=block"}
+	xContentTypeOptions := []string{"nosniff"}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Process OPTIONS requests
 		if r.Method == http.MethodOptions {
@@ -620,16 +630,16 @@ func corsMiddleware(next http.Handler, allowFrameLoading bool) http.Handler {
 			// Syncthing GUI as part of their own website
 			// through a proxy, so they don't need to set the
 			// allowFrameLoading bool.)
-			w.Header().Set("X-Frame-Options", "SAMEORIGIN")
+			w.Header()["X-Frame-Options"] = xFrameOptions
 		}
 
 		// If the browser senses an XSS attack it's allowed to take
 		// action. (How this would not always be the default I
 		// don't fully understand.)
-		w.Header().Set("X-XSS-Protection", "1; mode=block")
+		w.Header()["X-Xss-Protection"] = xXSSProtection
 
 		// Our content type headers are correct. Don't guess.
-		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header()["X-Content-Type-Options"] = xContentTypeOptions
 
 		// For everything else, pass to the next handler
 		next.ServeHTTP(w, r)
@@ -650,19 +660,28 @@ func redirectToHTTPSMiddleware(h http.Handler) http.Handler {
 }
 
 func noCacheMiddleware(h http.Handler) http.Handler {
+	// See corsMiddleware: constant headers are pre-allocated slices
+	// assigned directly, under canonical keys. Expires stays a Set:
+	// its value is new per request.
+	cacheControl := []string{"max-age=0, no-cache, no-store"}
+	pragma := []string{"no-cache"}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Cache-Control", "max-age=0, no-cache, no-store")
+		w.Header()["Cache-Control"] = cacheControl
 		w.Header().Set("Expires", time.Now().UTC().Format(http.TimeFormat))
-		w.Header().Set("Pragma", "no-cache")
+		w.Header()["Pragma"] = pragma
 		h.ServeHTTP(w, r)
 	})
 }
 
 func withDetailsMiddleware(id protocol.DeviceID, h http.Handler) http.Handler {
 	idStr := id.String()
+	// See corsMiddleware: constant headers are pre-allocated slices
+	// assigned directly, under canonical keys.
+	xSyncthingVersion := []string{build.Version}
+	xSyncthingID := []string{idStr}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("X-Syncthing-Version", build.Version)
-		w.Header().Set("X-Syncthing-ID", idStr)
+		w.Header()["X-Syncthing-Version"] = xSyncthingVersion
+		w.Header()["X-Syncthing-Id"] = xSyncthingID
 		h.ServeHTTP(w, r)
 	})
 }
@@ -737,7 +756,12 @@ func (s *service) deletePendingFolders(w http.ResponseWriter, r *http.Request) {
 }
 
 func (*service) restPing(w http.ResponseWriter, _ *http.Request) {
-	sendJSON(w, map[string]string{"ping": "pong"})
+	// Constant JSON body, byte-identical to the previous sendJSON
+	// output ({"ping":"pong"} plus newline). Writing the []byte
+	// literal does not allocate; sendJSON allocated a map, an encoder
+	// and a buffer per call.
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = w.Write([]byte("{\"ping\":\"pong\"}\n"))
 }
 
 func (*service) getSystemPaths(w http.ResponseWriter, _ *http.Request) {
@@ -867,12 +891,15 @@ func (s *service) postDBRevert(_ http.ResponseWriter, r *http.Request) {
 }
 
 func getPagingParams(qs url.Values) (int, int) {
-	// Cap page and perpage so that (page-1)*perpage, as computed by
-	// getFolderErrors and by the model (newPager, Jobs), cannot
-	// overflow int64 and turn negative: with both capped at
-	// 1<<31-1 the product stays below 2^62. The cap also keeps the
-	// value in range of int on 32-bit builds. The default perpage
-	// (1<<16) is unchanged.
+	// Cap page and perpage at 1<<31-1 so each value stays in range of
+	// int on 32-bit builds, and cap page further so that
+	// (page-1)*perpage, as computed by getFolderErrors and by the
+	// model (newPager, Jobs), stays within int32 too: the per-value
+	// cap alone does not bound the product -- with page == perpage ==
+	// 1<<31-1 it wraps to a negative int32, which getFolderErrors and
+	// Jobs then use as a slice index (panic) and newPager as toSkip
+	// (silently drops everything). The default perpage (1<<16) and
+	// all small values are unchanged.
 	const maxPagingParam = 1<<31 - 1
 	page, err := strconv.Atoi(qs.Get("page"))
 	if err != nil || page < 1 {
@@ -885,6 +912,17 @@ func getPagingParams(qs url.Values) (int, int) {
 		perpage = 1 << 16
 	} else if perpage > maxPagingParam {
 		perpage = maxPagingParam
+	}
+	// Cap page further, in int64 arithmetic, so that
+	// (page-1)*perpage stays within int32: with page == perpage ==
+	// 1<<31-1 the product wraps to a negative int32, which
+	// getFolderErrors and Jobs then use as a slice index (panic)
+	// and newPager as toSkip (silently drops everything). The
+	// int64 is load-bearing: maxPagingParam/perpage + 1 overflows
+	// int32 when perpage == 1 (2^31), which would cap every page
+	// down to a negative number on 32-bit builds.
+	if maxPage := int64(maxPagingParam)/int64(perpage) + 1; int64(page) > maxPage {
+		page = int(maxPage)
 	}
 	return page, perpage
 }
@@ -1701,7 +1739,10 @@ func (s *service) postDBPrio(w http.ResponseWriter, r *http.Request) {
 }
 
 func (*service) getHealth(w http.ResponseWriter, _ *http.Request) {
-	sendJSON(w, map[string]string{"status": "OK"})
+	// Constant JSON body, byte-identical to the previous sendJSON
+	// output ({"status":"OK"} plus newline). See restPing.
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = w.Write([]byte("{\"status\":\"OK\"}\n"))
 }
 
 func (*service) getQR(w http.ResponseWriter, r *http.Request) {

@@ -21,6 +21,16 @@ type txPreparedStmts struct {
 	// the transaction is used sequentially, so the buffer may be reused
 	// between batches.
 	insertBlocksArgs []any
+
+	// insertFileInfoSQL / insertBlockListSQL cache the multi-row
+	// INSERT statement texts used by the batched fileinfo and
+	// blocklist inserts in Update, keyed by the number of rows in
+	// the batch; insertFileInfoArgs / insertBlockListArgs are the
+	// reusable argument buffers for those inserts.
+	insertFileInfoSQL   map[int]string
+	insertFileInfoArgs  []any
+	insertBlockListSQL  map[int]string
+	insertBlockListArgs []any
 }
 
 func (p *txPreparedStmts) Preparex(query string) (*sqlx.Stmt, error) {

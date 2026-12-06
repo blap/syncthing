@@ -27,14 +27,29 @@ func (s *folderDB) GetDeviceFile(device protocol.DeviceID, file string) (protoco
 	file = osutil.NormalizedFilename(file)
 
 	var ind indirectFI
-	err := s.stmt(`
-		SELECT fi.fiprotobuf, bl.blprotobuf FROM fileinfos fi
-		INNER JOIN files f on fi.sequence = f.sequence
-		LEFT JOIN blocklists bl ON bl.blocklist_hash = f.blocklist_hash
-		INNER JOIN devices d ON f.device_idx = d.idx
-		INNER JOIN file_names n ON f.name_idx = n.idx
-		WHERE d.device_id = ? AND n.name = ?
-	`).Get(&ind, device.String(), file)
+	var err error
+	if device == protocol.LocalDeviceID {
+		// Fast path for the local device: probe by the cached
+		// localDeviceIdx instead of joining devices and formatting
+		// the device ID string per call. All production callers
+		// use LocalDeviceID here.
+		err = s.stmt(`
+			SELECT fi.fiprotobuf, bl.blprotobuf FROM fileinfos fi
+			INNER JOIN files f on fi.sequence = f.sequence
+			LEFT JOIN blocklists bl ON bl.blocklist_hash = f.blocklist_hash
+			INNER JOIN file_names n ON f.name_idx = n.idx
+			WHERE f.device_idx = {{.LocalDeviceIdx}} AND n.name = ?
+		`).Get(&ind, file)
+	} else {
+		err = s.stmt(`
+			SELECT fi.fiprotobuf, bl.blprotobuf FROM fileinfos fi
+			INNER JOIN files f on fi.sequence = f.sequence
+			LEFT JOIN blocklists bl ON bl.blocklist_hash = f.blocklist_hash
+			INNER JOIN devices d ON f.device_idx = d.idx
+			INNER JOIN file_names n ON f.name_idx = n.idx
+			WHERE d.device_id = ? AND n.name = ?
+		`).Get(&ind, device.String(), file)
+	}
 	if errors.Is(err, sql.ErrNoRows) {
 		return protocol.FileInfo{}, false, nil
 	}

@@ -1425,12 +1425,14 @@ func (f *sendReceiveFolder) shortcutFile(file, curFile protocol.FileInfo, dbUpda
 // the relevant copies when possible, or passes it to the puller routine.
 func (f *sendReceiveFolder) copierRoutine(ctx context.Context, in <-chan copyBlocksState, pullChan chan<- pullBlockState, out chan<- *sharedPullerState) {
 	otherFolderFilesystems := make(map[string]fs.Filesystem)
-	for folder, cfg := range f.model.cfg.Folders() {
+	f.model.mut.RLock()
+	for folder, cfg := range f.model.folderCfgs {
 		if folder == f.ID || !cfg.BlockIndexing {
 			continue
 		}
-		otherFolderFilesystems[folder] = cfg.Filesystem()
+		otherFolderFilesystems[folder] = f.model.folderFilesystems[folder]
 	}
+	f.model.mut.RUnlock()
 
 	for state := range in {
 		if f.Type != config.FolderTypeReceiveEncrypted {

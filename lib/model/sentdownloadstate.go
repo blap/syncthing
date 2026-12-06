@@ -77,8 +77,9 @@ func (s *sentFolderDownloadState) update(pullers []*sharedPullerState) []protoco
 			continue
 		}
 
-		if !pullerVersion.Equal(localFile.version) || !pullerCreated.Equal(localFile.created) {
-			// The version has changed or the puller was reconstructed due to failure.
+		if !pullerVersion.Equal(localFile.version) || !pullerCreated.Equal(localFile.created) || len(pullerBlockIndexes) < len(localFile.blockIndexes) {
+			// The version has changed, the puller was reconstructed due to
+			// failure, or the list of available blocks shrank.
 			// Clean up whatever we had for the old file, and advertise the new file.
 			updates = append(updates,
 				protocol.FileDownloadProgressUpdate{
@@ -102,7 +103,8 @@ func (s *sentFolderDownloadState) update(pullers []*sharedPullerState) []protoco
 		}
 
 		// Relies on the fact that sharedPullerState.Available() should always
-		// append.
+		// append; a shrinking list is treated as a version change above,
+		// so the slice below cannot underflow.
 		newBlocks := pullerBlockIndexes[len(localFile.blockIndexes):]
 
 		localFile.blockIndexes = append(localFile.blockIndexes, newBlocks...)

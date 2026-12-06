@@ -10,6 +10,8 @@ import (
 	"io"
 	"sync/atomic"
 	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
 )
 
 type countingReader struct {
@@ -18,6 +20,10 @@ type countingReader struct {
 	idString string
 	tot      atomic.Int64 // bytes
 	last     atomic.Int64 // unix nanos
+	// Cached prometheus child for this device, set by
+	// newRawConnection. Nil when built directly (tests): the call
+	// sites fall back to WithLabelValues then.
+	recvBytes prometheus.Counter
 }
 
 var (
@@ -30,7 +36,11 @@ func (c *countingReader) Read(bs []byte) (int, error) {
 	c.tot.Add(int64(n))
 	totalIncoming.Add(int64(n))
 	c.last.Store(time.Now().UnixNano())
-	metricDeviceRecvBytes.WithLabelValues(c.idString).Add(float64(n))
+	if c.recvBytes != nil {
+		c.recvBytes.Add(float64(n))
+	} else {
+		metricDeviceRecvBytes.WithLabelValues(c.idString).Add(float64(n))
+	}
 	return n, err
 }
 
@@ -46,6 +56,10 @@ type countingWriter struct {
 	idString string
 	tot      atomic.Int64 // bytes
 	last     atomic.Int64 // unix nanos
+	// Cached prometheus child for this device, set by
+	// newRawConnection. Nil when built directly (tests): the call
+	// site falls back to WithLabelValues then.
+	sentBytes prometheus.Counter
 }
 
 func (c *countingWriter) Write(bs []byte) (int, error) {
@@ -53,7 +67,11 @@ func (c *countingWriter) Write(bs []byte) (int, error) {
 	c.tot.Add(int64(n))
 	totalOutgoing.Add(int64(n))
 	c.last.Store(time.Now().UnixNano())
-	metricDeviceSentBytes.WithLabelValues(c.idString).Add(float64(n))
+	if c.sentBytes != nil {
+		c.sentBytes.Add(float64(n))
+	} else {
+		metricDeviceSentBytes.WithLabelValues(c.idString).Add(float64(n))
+	}
 	return n, err
 }
 

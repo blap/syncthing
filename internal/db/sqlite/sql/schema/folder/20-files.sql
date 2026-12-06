@@ -88,6 +88,16 @@ CREATE INDEX IF NOT EXISTS idx_files_need_size ON files (size)
 CREATE INDEX IF NOT EXISTS idx_files_need_modified ON files (modified)
     WHERE local_flags & 32 != 0 AND local_flags & 2 = 0
 ;
+-- Partial indexes for the global files needed by a remote device,
+-- ordered by size or modification time (neededGlobalFilesRemote).
+-- The predicate matches the query: only global rows (FlagLocalGlobal
+-- = 16) that are not invalid (LocalInvalidFlags = 79).
+CREATE INDEX IF NOT EXISTS idx_a6_global_size ON files (size)
+    WHERE local_flags & 16 != 0 AND local_flags & 79 = 0
+;
+CREATE INDEX IF NOT EXISTS idx_a6_global_modified ON files (modified)
+    WHERE local_flags & 16 != 0 AND local_flags & 79 = 0
+;
 -- We need to look by name_idx or version_idx for garbage collection.
 -- This will fail pre-migration for v4 schemas, which is fine.
 -- syncthing:ignore-failure

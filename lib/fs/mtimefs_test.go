@@ -8,6 +8,7 @@ package fs
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -222,6 +223,58 @@ func TestMtimeFSInsensitive(t *testing.T) {
 	t.Run("with case insensitive mtimefs", func(t *testing.T) {
 		theTest(t, newMtimeFS(t.TempDir(), make(mapStore), WithCaseInsensitivity(true)), true)
 	})
+}
+
+// countingStore wraps a mapStore and counts GetMtime calls.
+type countingStore struct {
+	store mapStore
+	gets  int
+}
+
+func (s *countingStore) PutMtime(folder, name string, real, virtual time.Time) error {
+	return s.store.PutMtime(folder, name, real, virtual)
+}
+
+func (s *countingStore) GetMtime(folder, name string) (real, virtual time.Time) {
+	s.gets++
+	return s.store.GetMtime(folder, name)
+}
+
+func (s *countingStore) DeleteMtime(folder, name string) error {
+	return s.store.DeleteMtime(folder, name)
+}
+
+func TestMtimeFSCacheCap(t *testing.T) {
+	const n = 100000
+	db := &countingStore{store: make(mapStore)}
+	f := newMtimeFS(t.TempDir(), db)
+
+	names := make([]string, n)
+	for i := range names {
+		names[i] = fmt.Sprintf("file%06d", i)
+	}
+
+	// First pass: cold cache, one query per name.
+	for _, name := range names {
+		f.load(name)
+	}
+	if db.gets != n {
+		t.Fatalf("first pass: got %d GetMtime calls, want %d", db.gets, n)
+	}
+
+	// Second pass: the cache is capped at maxMtimeCacheEntries entries,
+	// so only the names past the cap are re-queried (~n - cap).
+	db.gets = 0
+	for _, name := range names {
+		f.load(name)
+	}
+	t.Logf("second pass GetMtime calls: %d (n=%d, cap=%d)", db.gets, n, maxMtimeCacheEntries)
+	if db.gets > 40000 {
+		t.Errorf("second pass: got %d GetMtime calls, want at most 40000 (cache cap cliff)", db.gets)
+	}
+	if db.gets == 0 {
+		t.Errorf("second pass: got 0 GetMtime calls, want > 0 (cache is capped at %d entries)", maxMtimeCacheEntries)
+	}
 }
 
 // The mapStore is a simple database

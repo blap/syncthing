@@ -11,9 +11,19 @@ import (
 	"errors"
 	"sync"
 
+	"github.com/prometheus/client_golang/prometheus"
+
 	"github.com/syncthing/syncthing/lib/fs"
 	"github.com/syncthing/syncthing/lib/protocol"
 )
+
+// hashedBytesCounters caches the metricHashedBytes child per folder, so
+// HashFile does not pay the WithLabelValues lookup once per hashed file.
+// HashFile is a free function called from the puller as well as the
+// scanner, so the counter cannot be passed in; the map holds the same
+// counter object WithLabelValues would return for the folder. Entries are
+// never removed; folders are few and long-lived.
+var hashedBytesCounters sync.Map // map[string]prometheus.Counter
 
 // HashFile hashes the files and returns a list of blocks representing the file.
 func HashFile(ctx context.Context, folderID string, fs fs.Filesystem, path string, blockSize int, counter Counter) ([]protocol.BlockInfo, error) {
@@ -56,7 +66,15 @@ func HashFile(ctx context.Context, folderID string, fs fs.Filesystem, path strin
 
 	// Only count the bytes once the hash is known to be valid, so a
 	// discarded hash does not inflate the metric.
-	metricHashedBytes.WithLabelValues(folderID).Add(float64(size))
+	if v, ok := hashedBytesCounters.Load(folderID); ok {
+		v.(prometheus.Counter).Add(float64(size))
+	} else {
+		// First hash for this folder: resolve the child once and
+		// cache it. A concurrent first hash resolves the same child
+		// object, so whichever store wins is equivalent.
+		c, _ := hashedBytesCounters.LoadOrStore(folderID, metricHashedBytes.WithLabelValues(folderID))
+		c.(prometheus.Counter).Add(float64(size))
+	}
 
 	return blocks, nil
 }

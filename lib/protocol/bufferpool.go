@@ -20,6 +20,7 @@ type bufferPool struct {
 	skips  atomic.Int64
 	misses atomic.Int64
 	pools  []sync.Pool
+	boxes  sync.Pool // recycled *[]byte boxes for the bucket pools
 	hits   []atomic.Int64
 }
 
@@ -42,7 +43,11 @@ func (p *bufferPool) Get(size int) []byte {
 	for j := bkt; j < len(BlockSizes); j++ {
 		if intf := p.pools[j].Get(); intf != nil {
 			p.hits[j].Add(1)
-			bs := *intf.(*[]byte)
+			box := intf.(*[]byte)
+			// Copy the header out of the box before recycling it:
+			// the box must never alias a live buffer.
+			bs := *box
+			p.boxes.Put(box)
 			return bs[:size]
 		}
 	}
@@ -69,7 +74,18 @@ func (p *bufferPool) Put(bs []byte) {
 
 	p.puts.Add(1)
 	bkt := putBucketForCap(cap(bs))
-	p.pools[bkt].Put(&bs)
+	// Reuse a box instead of taking the address of the parameter: &bs
+	// makes the slice header escape to the heap on every Put call,
+	// including the early-return path above. A box taken from the pool
+	// is freshly filled in here, so it never aliases a live buffer.
+	var box *[]byte
+	if intf := p.boxes.Get(); intf != nil {
+		box = intf.(*[]byte)
+	} else {
+		box = new([]byte)
+	}
+	*box = bs
+	p.pools[bkt].Put(box)
 }
 
 // getBucketForLen returns the bucket where we should get a slice of a

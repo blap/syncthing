@@ -1950,6 +1950,10 @@ type requestResponse struct {
 	data   []byte
 	closed chan struct{}
 	once   sync.Once
+	// Limiters the bytes were taken from, given back on Close. Empty for
+	// responses created by newRequestResponse.
+	limiters  semaphore.MultiSemaphore
+	limitSize int
 }
 
 func newRequestResponse(size int) *requestResponse {
@@ -1967,6 +1971,11 @@ func (r *requestResponse) Close() {
 	r.once.Do(func() {
 		protocol.BufferPool.Put(r.data)
 		close(r.closed)
+		// Give back the limiter bytes here instead of from a goroutine
+		// waiting on Close: Wait returns exactly when Close is called,
+		// so the instant is the same. The once keeps this unique even
+		// if Close is called twice. No-op when limiters is empty.
+		r.limiters.Give(r.limitSize)
 	})
 }
 
@@ -2120,11 +2129,8 @@ func newLimitedRequestResponse(size int, limiters ...*semaphore.Semaphore) *requ
 	multi.Take(size)
 
 	res := newRequestResponse(size)
-
-	go func() {
-		res.Wait()
-		multi.Give(size)
-	}()
+	res.limiters = multi
+	res.limitSize = size
 
 	return res
 }

@@ -7,6 +7,7 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
@@ -312,8 +313,20 @@ func (c *configMuxBuilder) registerGUI(path string) {
 }
 
 func (c *configMuxBuilder) adjustConfig(w http.ResponseWriter, r *http.Request) {
-	to, err := config.ReadJSON(r.Body, c.id)
+	// Bounded read (see maxRequestBodySize): the config body used to be
+	// read in full by config.ReadJSON with no limit.
+	bs, err := io.ReadAll(io.LimitReader(r.Body, maxRequestBodySize+1))
 	r.Body.Close()
+	if err != nil {
+		slog.Error("Failed to read posted config", slogutil.Error(err))
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if len(bs) > maxRequestBodySize {
+		http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+		return
+	}
+	to, err := config.ReadJSON(bytes.NewReader(bs), c.id)
 	if err != nil {
 		slog.Error("Failed to decode posted config", slogutil.Error(err))
 		http.Error(w, err.Error(), http.StatusBadRequest)

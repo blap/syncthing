@@ -118,11 +118,53 @@ func TestFileInfoWireSizeRandom(t *testing.T) {
 		checkWireSize(t, randomFileInfo(rng))
 	}
 
-	// The inline Index size in writeMessage must equal proto.Size
-	// exactly: an undersize would panic in MarshalTo, an oversize would
-	// corrupt the length prefix. Verify through the real send path: the
-	// message length prefix must equal proto.Size and the frame must hold
-	// exactly that many message bytes.
+	// The inline Index/IndexUpdate size in writeMessage must equal
+	// proto.Size exactly: an undersize would panic in MarshalTo, an
+	// oversize would corrupt the length prefix. Verify through the real
+	// send path: the message length prefix must equal proto.Size and
+	// the frame must hold exactly that many message bytes.
+	checkWire := func(t *testing.T, wire proto.Message, roundTrip bool) {
+		t.Helper()
+		buf := new(bytes.Buffer)
+		c := &rawConnection{
+			cr:          &countingReader{Reader: buf},
+			cw:          &countingWriter{Writer: buf},
+			compression: CompressionNever,
+		}
+		if err := c.writeMessage(wire); err != nil {
+			t.Fatal(err)
+		}
+		bs := buf.Bytes()
+		hdrSize := int(binary.BigEndian.Uint16(bs))
+		msgLen := int(binary.BigEndian.Uint32(bs[2+hdrSize:]))
+		if want := proto.Size(wire); msgLen != want {
+			t.Fatalf("inline size = %d, proto.Size = %d\n%+v", msgLen, want, wire)
+		}
+		if got := len(bs); got != 2+hdrSize+4+msgLen {
+			t.Fatalf("frame length = %d, want %d (2 + %d header + 4 + %d message)", got, 2+hdrSize+4+msgLen, hdrSize, msgLen)
+		}
+		if roundTrip {
+			got, err := c.readMessage(make([]byte, 4))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !proto.Equal(got, wire) {
+				t.Fatalf("round-tripped message differs:\n got %+v\nwant %+v", got, wire)
+			}
+		}
+	}
+	// Round-trip only when the receive-side inline validation accepts
+	// the index (block hashes must be 32 or 48 bytes).
+	hashesValid := func(files []FileInfo) bool {
+		for _, f := range files {
+			for _, b := range f.Blocks {
+				if l := len(b.Hash); l != 32 && l != 48 {
+					return false
+				}
+			}
+		}
+		return true
+	}
 	for i := 0; i < 100; i++ {
 		idx := &Index{
 			Folder:       []string{"", "default"}[rng.Intn(2)],
@@ -138,44 +180,56 @@ func TestFileInfoWireSizeRandom(t *testing.T) {
 			}
 			idx.Files = append(idx.Files, big)
 		}
-		wire := idx.toWire()
-		buf := new(bytes.Buffer)
-		c := &rawConnection{
-			cr:          &countingReader{Reader: buf},
-			cw:          &countingWriter{Writer: buf},
-			compression: CompressionNever,
+		checkWire(t, idx.toWire(), hashesValid(idx.Files))
+	}
+	// Same check for IndexUpdate, which shares the inline size loop in
+	// writeMessage and adds PrevSequence (field 4, omitted when zero).
+	for i := 0; i < 100; i++ {
+		idxUp := &IndexUpdate{
+			Folder:       []string{"", "default"}[rng.Intn(2)],
+			LastSequence: int64([]int{0, 1, 100, 1 << 40}[rng.Intn(4)]),
+			PrevSequence: int64([]int{0, 0, 1, 999, 1 << 40}[rng.Intn(5)]),
 		}
-		if err := c.writeMessage(wire); err != nil {
-			t.Fatal(err)
+		for j := 0; j < rng.Intn(5); j++ {
+			idxUp.Files = append(idxUp.Files, randomFileInfo(rng))
 		}
-		bs := buf.Bytes()
-		hdrSize := int(binary.BigEndian.Uint16(bs))
-		msgLen := int(binary.BigEndian.Uint32(bs[2+hdrSize:]))
-		if want := proto.Size(wire); msgLen != want {
-			t.Fatalf("inline Index size = %d, proto.Size = %d\n%+v", msgLen, want, idx)
-		}
-		if got := len(bs); got != 2+hdrSize+4+msgLen {
-			t.Fatalf("frame length = %d, want %d (2 + %d header + 4 + %d message)", got, 2+hdrSize+4+msgLen, hdrSize, msgLen)
-		}
-		// Round-trip when the receive-side inline validation accepts
-		// the index (block hashes must be 32 or 48 bytes).
-		roundTrip := true
-		for _, f := range idx.Files {
-			for _, b := range f.Blocks {
-				if l := len(b.Hash); l != 32 && l != 48 {
-					roundTrip = false
-				}
+		if i%10 == 0 {
+			big := FileInfo{Name: "big.bin", Size: 500 * (128 << 10), RawBlockSize: 128 << 10}
+			for k := 0; k < 500; k++ {
+				big.Blocks = append(big.Blocks, BlockInfo{Hash: make([]byte, 32), Offset: int64(k) * (128 << 10), Size: 128 << 10})
 			}
+			idxUp.Files = append(idxUp.Files, big)
 		}
-		if roundTrip {
-			got, err := c.readMessage(make([]byte, 4))
-			if err != nil {
-				t.Fatal(err)
+		checkWire(t, idxUp.toWire(), hashesValid(idxUp.Files))
+	}
+	// Deterministic fixtures covering shapes the random loop may miss,
+	// for both message types.
+	fixtureFiles := func(nFiles, nBlocks int) []FileInfo {
+		files := make([]FileInfo, 0, nFiles)
+		for i := 0; i < nFiles; i++ {
+			f := FileInfo{Name: "file.bin", Size: int64(nBlocks) * (128 << 10), RawBlockSize: 128 << 10, Type: FileInfoTypeFile}
+			for k := 0; k < nBlocks; k++ {
+				f.Blocks = append(f.Blocks, BlockInfo{Hash: make([]byte, 32), Offset: int64(k) * (128 << 10), Size: 128 << 10})
 			}
-			if !proto.Equal(got, wire) {
-				t.Fatalf("round-tripped index differs:\n got %+v\nwant %+v", got, wire)
-			}
+			files = append(files, f)
 		}
+		return files
+	}
+	for _, tc := range []struct {
+		name    string
+		files   []FileInfo
+		prevSeq int64
+	}{
+		{"100 files x 500 blocks", fixtureFiles(100, 500), 999},
+		{"1 file x 500 blocks", fixtureFiles(1, 500), 0},
+		{"1 file x 1 block", fixtureFiles(1, 1), 42},
+		{"0 files", nil, 0},
+		{"3 files x 0 blocks", fixtureFiles(3, 0), 7},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checkWire(t, (&Index{Folder: "default", LastSequence: 1000, Files: tc.files}).toWire(), true)
+			checkWire(t, (&IndexUpdate{Folder: "default", LastSequence: 1000, PrevSequence: tc.prevSeq, Files: tc.files}).toWire(), true)
+		})
 	}
 }
 

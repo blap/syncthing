@@ -68,6 +68,53 @@ func TestPutBucketNumbers(t *testing.T) {
 	}
 }
 
+func TestBufferPoolBoxRecycling(t *testing.T) {
+	bp := newBufferPool()
+
+	// Round-trip: a Put buffer comes back from Get with the same
+	// backing array.
+	bs := bp.Get(MinBlockSize)
+	for i := range bs {
+		bs[i] = 0xAB
+	}
+	bp.Put(bs)
+	bs2 := bp.Get(MinBlockSize)
+	if len(bs2) != MinBlockSize || &bs2[0] != &bs[0] {
+		t.Fatalf("round-tripped buffer differs: len %d, same backing array: %v", len(bs2), &bs2[0] == &bs[0])
+	}
+	for i := range bs2 {
+		if bs2[i] != 0xAB {
+			t.Fatalf("round-tripped buffer contents changed at %d", i)
+		}
+	}
+
+	// Hit in a bigger bucket: a buffer Put at 2*MinBlockSize must
+	// satisfy a smaller Get, and the recycled box must not alias the
+	// live buffer when another Put reuses it.
+	big := bp.Get(2 * MinBlockSize)
+	for i := range big {
+		big[i] = 0xCD
+	}
+	bp.Put(big)
+	small := bp.Get(MinBlockSize)
+	if len(small) != MinBlockSize || cap(small) != 2*MinBlockSize {
+		t.Fatalf("expected a %d byte buffer from the bigger bucket, got len %d cap %d", MinBlockSize, len(small), cap(small))
+	}
+	other := bp.Get(MinBlockSize)
+	bp.Put(other)
+	// The Put above may have reused the box Get recycled; the live
+	// buffer must be untouched by it.
+	if len(small) != MinBlockSize || cap(small) != 2*MinBlockSize {
+		t.Fatalf("live buffer header changed by another Put: len %d cap %d", len(small), cap(small))
+	}
+	for i := range small {
+		if small[i] != 0xCD {
+			t.Fatalf("live buffer contents changed at %d", i)
+		}
+	}
+	bp.Put(small)
+}
+
 func TestStressBufferPool(t *testing.T) {
 	if testing.Short() {
 		t.Skip()

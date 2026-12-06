@@ -19,7 +19,6 @@ import (
 	"github.com/syncthing/syncthing/internal/db"
 	"github.com/syncthing/syncthing/internal/gen/bep"
 	"github.com/syncthing/syncthing/internal/gen/dbproto"
-	"github.com/syncthing/syncthing/internal/itererr"
 	"github.com/syncthing/syncthing/internal/slogutil"
 	"github.com/syncthing/syncthing/lib/osutil"
 	"github.com/syncthing/syncthing/lib/protocol"
@@ -69,12 +68,18 @@ func (s *folderDB) Update(device protocol.DeviceID, fs []protocol.FileInfo, opti
 	// the same index.
 	nameIdxs := make(map[string]int64, len(fs))
 	versionIdxs := make(map[string]int64, len(fs))
+	// versionStrs holds each file's Version.String(), computed once in
+	// the dedup loop below and reused for the lookup in the main loop,
+	// instead of formatting the vector twice per file. The index i is
+	// the same fs in both loops, so the alignment holds.
+	versionStrs := make([]string, len(fs))
 	if len(fs) > 0 {
 		names := make(map[string]struct{}, len(fs))
 		versions := make(map[string]struct{}, len(fs))
-		for _, f := range fs {
+		for i, f := range fs {
 			names[osutil.NormalizedFilename(f.Name)] = struct{}{}
-			versions[f.Version.String()] = struct{}{}
+			versionStrs[i] = f.Version.String()
+			versions[versionStrs[i]] = struct{}{}
 		}
 		for _, batch := range []struct {
 			table  string
@@ -182,9 +187,9 @@ func (s *folderDB) Update(device protocol.DeviceID, fs []protocol.FileInfo, opti
 			return fmt.Errorf("missing name index for %q", f.Name)
 		}
 
-		versionIdx, ok := versionIdxs[f.Version.String()]
+		versionIdx, ok := versionIdxs[versionStrs[i]]
 		if !ok {
-			return fmt.Errorf("missing version index for %q", f.Version.String())
+			return fmt.Errorf("missing version index for %q", versionStrs[i])
 		}
 
 		var localSeq int64
@@ -558,7 +563,7 @@ func (s *folderDB) recalcGlobalForFolder(txp *txPreparedStmts) error {
 func (s *folderDB) recalcGlobalForFile(txp *txPreparedStmts, file string) error {
 	//nolint:sqlclosecheck
 	selStmt, err := txp.Preparex(`
-		SELECT n.name, f.device_idx, f.sequence, f.modified, v.version, f.deleted, f.local_flags FROM files f
+		SELECT n.name, f.device_idx, f.sequence, f.modified, v.version, f.deleted, f.local_flags, n.idx FROM files f
 		INNER JOIN file_versions v ON v.idx = f.version_idx
 		INNER JOIN file_names n ON n.idx = f.name_idx
 		WHERE n.name = ?
@@ -566,8 +571,26 @@ func (s *folderDB) recalcGlobalForFile(txp *txPreparedStmts, file string) error 
 	if err != nil {
 		return wrap(err, "prepare select")
 	}
-	es, err := itererr.Collect(iterStructs[fileRow](selStmt.Queryx(file)))
+	// Scan the rows manually instead of iterStructs[fileRow]: the
+	// dbVector field makes StructScan comparatively expensive here.
+	// The Scan arguments below are in exactly the SELECT column order
+	// above (name, device_idx, sequence, modified, version, deleted,
+	// local_flags, name_idx) — keep the SELECT and the Scan in sync.
+	//nolint:sqlclosecheck
+	rows, err := selStmt.Queryx(file)
 	if err != nil {
+		return wrap(err)
+	}
+	defer rows.Close()
+	var es []fileRow
+	for rows.Next() {
+		var e fileRow
+		if err := rows.Scan(&e.Name, &e.DeviceIdx, &e.Sequence, &e.Modified, &e.Version, &e.Deleted, &e.LocalFlags, &e.NameIdx); err != nil {
+			return wrap(err)
+		}
+		es = append(es, e)
+	}
+	if err := rows.Err(); err != nil {
 		return wrap(err)
 	}
 	if len(es) == 0 {
@@ -607,16 +630,18 @@ func (s *folderDB) recalcGlobalForFile(txp *txPreparedStmts, file string) error 
 	// computed flags, every other row with the need or global flag set
 	// has those bits cleared. This is the same set of rows and the same
 	// resulting values as the two UPDATEs it replaces, with one statement
-	// execution less per file.
+	// execution less per file. name_idx is passed directly from the
+	// SELECT above (global.NameIdx) instead of a scalar subquery on
+	// file_names.
 	//nolint:sqlclosecheck
 	upStmt, err := txp.Preparex(`
 		UPDATE files SET local_flags = CASE WHEN device_idx = ? AND sequence = ? THEN ? ELSE local_flags & ? END
-		WHERE name_idx = (SELECT idx FROM file_names WHERE name = ?) AND ((device_idx = ? AND sequence = ?) OR local_flags & ? != 0)
+		WHERE name_idx = ? AND ((device_idx = ? AND sequence = ?) OR local_flags & ? != 0)
 	`)
 	if err != nil {
 		return wrap(err)
 	}
-	if _, err := upStmt.Exec(global.DeviceIdx, global.Sequence, global.LocalFlags, ^(protocol.FlagLocalNeeded | protocol.FlagLocalGlobal), global.Name, global.DeviceIdx, global.Sequence, protocol.FlagLocalNeeded|protocol.FlagLocalGlobal); err != nil {
+	if _, err := upStmt.Exec(global.DeviceIdx, global.Sequence, global.LocalFlags, ^(protocol.FlagLocalNeeded | protocol.FlagLocalGlobal), global.NameIdx, global.DeviceIdx, global.Sequence, protocol.FlagLocalNeeded|protocol.FlagLocalGlobal); err != nil {
 		return wrap(err)
 	}
 
@@ -650,6 +675,10 @@ type fileRow struct {
 	Size       int64
 	LocalFlags protocol.FlagLocal `db:"local_flags"`
 	Deleted    bool
+	// NameIdx is the file_names idx for Name, selected alongside the
+	// other columns so the recalc UPDATE can use it directly instead
+	// of a scalar subquery.
+	NameIdx int64 `db:"name_idx"`
 }
 
 func (e fileRow) Compare(other fileRow) int {

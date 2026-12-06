@@ -17,6 +17,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/prometheus/client_golang/prometheus"
 	metrics "github.com/rcrowley/go-metrics"
 	"golang.org/x/text/unicode/norm"
 
@@ -95,7 +96,7 @@ func WalkWithoutHashing(ctx context.Context, cfg Config) chan ScanResult {
 }
 
 func newWalker(cfg Config) *walker {
-	w := &walker{cfg}
+	w := &walker{Config: cfg}
 
 	if w.CurrentFiler == nil {
 		w.CurrentFiler = noCurrentFiler{}
@@ -108,6 +109,9 @@ func newWalker(cfg Config) *walker {
 	}
 
 	registerFolderMetrics(w.Folder)
+	// Cache the scanned-items counter child for this folder, so the
+	// per-item Inc() does not pay the WithLabelValues lookup.
+	w.scannedItems = metricScannedItems.WithLabelValues(w.Folder)
 	return w
 }
 
@@ -119,6 +123,11 @@ var (
 
 type walker struct {
 	Config
+
+	// scannedItems is the cached metricScannedItems child for w.Folder,
+	// set by newWalker. It is the same counter WithLabelValues would
+	// return; caching it avoids the lookup once per scanned item.
+	scannedItems prometheus.Counter
 }
 
 // Walk returns the list of files found in the local folder by scanning the
@@ -299,7 +308,13 @@ func (w *walker) walkAndHashFiles(ctx context.Context, toHashChan chan<- protoco
 		default:
 		}
 
-		metricScannedItems.WithLabelValues(w.Folder).Inc()
+		if w.scannedItems != nil {
+			w.scannedItems.Inc()
+		} else {
+			// Walker not built by newWalker (tests); resolve the
+			// counter the slow way instead of crashing on nil.
+			metricScannedItems.WithLabelValues(w.Folder).Inc()
+		}
 
 		// Return value used when we are returning early and don't want to
 		// process the item. For directories, this means do-not-descend.

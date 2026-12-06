@@ -1636,8 +1636,12 @@ func (f *sendReceiveFolder) pullBlock(ctx context.Context, state pullBlockState,
 			// We are reusing a file (contents apparently weren't all-zeroes
 			// previously), or sparse files are disabled, so we need to
 			// actually write the block.
-			zeroes := make([]byte, state.block.Size)
+			zeroes := protocol.BufferPool.Get(state.block.Size)
+			// The pool hands back buffers with stale contents; clear them
+			// so the "empty" block is actually zeroes.
+			clear(zeroes)
 			err = f.limitedWriteAt(ctx, fd, zeroes, state.block.Offset)
+			protocol.BufferPool.Put(zeroes)
 		}
 		if err != nil {
 			state.fail(fmt.Errorf("save: %w", err))

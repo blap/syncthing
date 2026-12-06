@@ -71,6 +71,14 @@ CREATE INDEX IF NOT EXISTS files_blocklist_hash_only ON files (blocklist_hash, d
 -- / cluster config, without scanning all local files and sorting.
 CREATE INDEX IF NOT EXISTS files_device_sequence ON files (device_idx, sequence)
 ;
+-- Covering index for the correlated probe in neededGlobalFilesRemote /
+-- needSizeRemote: the subquery looks up the remote file by (device, name)
+-- and compares its version, so (device_idx, name_idx, version_idx) lets
+-- the probe read version_idx from the index without touching the table
+-- row. It must be a separate index: extending the UNIQUE files_device_name
+-- index would break its uniqueness.
+CREATE INDEX IF NOT EXISTS idx_files_dev_name_ver ON files (device_idx, name_idx, version_idx)
+;
 -- We want to be able to iterate the files we need, ordered by size or
 -- modification time, without scanning all files and sorting. Partial:
 -- only rows with the need bit set and not ignored can be needed.

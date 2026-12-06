@@ -248,7 +248,9 @@ func (t *ProgressEmitter) Register(s *sharedPullerState) {
 	if t.disabled {
 		return
 	}
-	l.Debugln("progress emitter: registering", s.folder, s.file.Name)
+	if l.ShouldDebug("model") {
+		l.Debugln("progress emitter: registering", s.folder, s.file.Name)
+	}
 	if t.emptyLocked() {
 		t.timer.Reset(t.interval)
 	}
@@ -267,7 +269,9 @@ func (t *ProgressEmitter) Deregister(s *sharedPullerState) {
 		return
 	}
 
-	l.Debugln("progress emitter: deregistering", s.folder, s.file.Name)
+	if l.ShouldDebug("model") {
+		l.Debugln("progress emitter: deregistering", s.folder, s.file.Name)
+	}
 	delete(t.registry[s.folder], s.file.Name)
 }
 
@@ -279,7 +283,9 @@ func (t *ProgressEmitter) BytesCompleted(folder string) (bytes int64) {
 	for _, s := range t.registry[folder] {
 		bytes += s.Progress().BytesDone
 	}
-	l.Debugf("progress emitter: bytes completed for %s: %d", folder, bytes)
+	if l.ShouldDebug("model") {
+		l.Debugf("progress emitter: bytes completed for %s: %d", folder, bytes)
+	}
 	return
 }
 

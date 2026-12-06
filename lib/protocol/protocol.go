@@ -710,6 +710,17 @@ func checkFileInfoConsistency(f FileInfo) error {
 		// Non-deleted, non-invalid files should have at least one block
 		return errFileHasNoBlocks
 	}
+
+	// Block sizes and offsets must never be negative: a negative block
+	// size reaches BufferPool.Get in the puller and panics there, and a
+	// negative offset is never a valid position in a file. Zero is
+	// legitimate for both (an empty file has a single zero-size block
+	// at offset zero).
+	for _, b := range f.Blocks {
+		if b.Size < 0 || b.Offset < 0 {
+			return fmt.Errorf("block has negative size %d or offset %d", b.Size, b.Offset)
+		}
+	}
 	return nil
 }
 
@@ -855,24 +866,39 @@ func (c *rawConnection) writeMessage(msg proto.Message) error {
 		metricDeviceSentMessages.WithLabelValues(c.idString).Inc()
 	}()
 
-	size := proto.Size(msg)
-	if idx, ok := msg.(*bep.Index); ok {
-		// Inline wire size of the Index, avoiding the reflective
-		// proto.Size walk over every file and block. The size feeds the
-		// buffer allocation and the length prefix below, so it must be
-		// exact: an undersize panics in MarshalTo, an oversize corrupts
-		// the length prefix, and either fails loudly.
-		//
-		// It must stay in sync with the Index and FileInfo messages in
-		// proto/bep/bep.proto; TestFileInfoWireSizeRandom verifies it
-		// against proto.Size on randomized indexes. The encoding is
-		// proto3: scalar fields holding their zero value are omitted,
-		// message fields are present when non-nil, a nil element of a
-		// repeated message field counts as an empty message, and the
-		// local-only fields (1000-1003) count when set. Locally-built
-		// indexes carry no unknown fields.
-		size = protoStringFieldSize(1, idx.Folder)
-		for _, f := range idx.Files {
+	// Inline wire size of Index and IndexUpdate messages, avoiding the
+	// reflective proto.Size walk over every file and block; other
+	// message types still use proto.Size below. The size feeds the
+	// buffer allocation and the length prefix below, so it must be
+	// exact: an undersize panics in MarshalTo, an oversize corrupts
+	// the length prefix, and either fails loudly.
+	//
+	// It must stay in sync with the Index, IndexUpdate and FileInfo
+	// messages in proto/bep/bep.proto; TestFileInfoWireSizeRandom
+	// verifies it against proto.Size on randomized indexes of both
+	// types. The encoding is proto3: scalar fields holding their zero
+	// value are omitted, message fields are present when non-nil, a nil
+	// element of a repeated message field counts as an empty message,
+	// and the local-only fields (1000-1003) count when set.
+	// Locally-built indexes carry no unknown fields. IndexUpdate adds
+	// PrevSequence (field 4, varint); Index has no field 4, so its
+	// zero value contributes nothing here.
+	var folder string
+	var files []*bep.FileInfo
+	var lastSeq, prevSeq int64
+	isIndex := false
+	switch m := msg.(type) {
+	case *bep.Index:
+		folder, files, lastSeq = m.Folder, m.Files, m.LastSequence
+		isIndex = true
+	case *bep.IndexUpdate:
+		folder, files, lastSeq, prevSeq = m.Folder, m.Files, m.LastSequence, m.PrevSequence
+		isIndex = true
+	}
+	size := 0
+	if isIndex {
+		size = protoStringFieldSize(1, folder)
+		for _, f := range files {
 			fileSize := 0
 			if f != nil {
 				fileSize += protoStringFieldSize(1, f.Name)
@@ -972,7 +998,10 @@ func (c *rawConnection) writeMessage(msg proto.Message) error {
 			}
 			size += protoMessageFieldSize(2, fileSize)
 		}
-		size += protoVarintFieldSize(3, uint64(idx.LastSequence))
+		size += protoVarintFieldSize(3, uint64(lastSeq))
+		size += protoVarintFieldSize(4, uint64(prevSeq))
+	} else {
+		size = proto.Size(msg)
 	}
 	hdr := &bep.Header{
 		Type: typeOf(msg),

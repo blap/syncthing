@@ -42,8 +42,9 @@ type mtimeFS struct {
 }
 
 // maxMtimeCacheEntries bounds the memory used by the mtime cache. When the
-// bound is reached the cache is dropped and rebuilt on demand; the database
-// remains the source of truth, so dropping entries is always safe.
+// bound is reached, entries read from the database are no longer added to
+// the cache (see load); the entries already cached are kept, and the
+// database remains the source of truth, so not caching is always safe.
 const maxMtimeCacheEntries = 1 << 16
 
 type MtimeFSOption func(*mtimeFS)
@@ -222,12 +223,15 @@ func (f *mtimeFS) load(name string) (ondisk, virtual time.Time) {
 	}
 	if f.cache == nil {
 		f.cache = make(map[string][2]time.Time)
-	} else if len(f.cache) >= maxMtimeCacheEntries {
-		// Bound memory usage; the database remains the source of
-		// truth, so dropping the cache is always safe.
-		f.cache = make(map[string][2]time.Time)
 	}
-	f.cache[name] = [2]time.Time{ondisk, virtual}
+	if len(f.cache) < maxMtimeCacheEntries {
+		// Bound memory usage without dropping the entries already
+		// cached: when the cache is full the value just read is
+		// returned without being stored, and the next load() for
+		// this name re-queries the database. The database remains
+		// the source of truth, so not caching is always safe.
+		f.cache[name] = [2]time.Time{ondisk, virtual}
+	}
 	return ondisk, virtual
 }
 

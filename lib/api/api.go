@@ -779,7 +779,7 @@ func (*service) getSystemDebug(w http.ResponseWriter, _ *http.Request) {
 
 func (*service) postSystemDebug(w http.ResponseWriter, r *http.Request) {
 	var levelRequest map[string]slog.Level
-	if err := json.NewDecoder(r.Body).Decode(&levelRequest); err != nil {
+	if err := unmarshalTo(r.Body, &levelRequest); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -1418,6 +1418,7 @@ func (*service) getEvents(w http.ResponseWriter, r *http.Request, eventSub event
 	if timeoutSec, timeoutErr := strconv.Atoi(timeoutStr); timeoutErr == nil && timeoutSec >= 0 { // 0 is a valid timeout
 		timeout = time.Duration(timeoutSec) * time.Second
 	}
+	timeout = min(timeout, 10*time.Minute)
 
 	// Flush before blocking, to indicate that we've received the request and
 	// that it should not be retried. Must set Content-Type header before

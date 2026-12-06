@@ -90,6 +90,14 @@ func TestGetIndexIDReturnsDBErrors(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Close the top-level DB on cleanup: closing only fdb.sql leaves the
+	// folder database file handles open, which breaks TempDir removal on
+	// Windows (the file stays locked) even though it passes on Linux.
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+	})
 	remote := protocol.DeviceID{42}
 	if err := db.SetIndexID(folderID, remote, protocol.NewIndexID()); err != nil {
 		t.Fatal(err)

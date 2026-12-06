@@ -249,7 +249,11 @@ func (w *walker) walkWithoutHashing(ctx context.Context) chan ScanResult {
 
 	go func() {
 		for file := range toHashChan {
-			finishedChan <- ScanResult{File: file}
+			select {
+			case finishedChan <- ScanResult{File: file}:
+			case <-ctx.Done():
+				return
+			}
 		}
 		close(finishedChan)
 	}()

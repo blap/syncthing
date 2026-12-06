@@ -77,8 +77,14 @@ func (f *BasicFilesystem) watchLoop(ctx context.Context, name string, roots []st
 				}
 			}
 			// When next scheduling a scan, do it on the entire folder as events have been lost.
-			outChan <- Event{Name: name, Type: NonRemove}
-			l.Debugln(f.Type(), f.URI(), "Watch: Event overflow, send \".\"")
+			select {
+			case outChan <- Event{Name: name, Type: NonRemove}:
+				l.Debugln(f.Type(), f.URI(), "Watch: Event overflow, send \".\"")
+			case <-ctx.Done():
+				notify.Stop(backendChan)
+				l.Debugln(f.Type(), f.URI(), "Watch: Stopped")
+				return
+			}
 		}
 
 		select {

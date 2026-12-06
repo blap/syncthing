@@ -253,7 +253,11 @@ func (m *basicAuthAndSessionMiddleware) handleLogout(w http.ResponseWriter, r *h
 
 func (m *basicAuthAndSessionMiddleware) newLoginToken(w http.ResponseWriter, r *http.Request) {
 	token := m.loginTokens.New()
-	sendJSON(w, map[string]string{"token": token})
+	sendJSON(w, struct {
+		Token string `json:"token"`
+	}{
+		Token: token,
+	})
 }
 
 func auth(username string, password string, guiCfg config.GUIConfiguration, ldapCfg config.LDAPConfiguration) bool {

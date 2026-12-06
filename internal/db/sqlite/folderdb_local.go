@@ -109,11 +109,36 @@ func (s *folderDB) AllLocalFilesWithPrefix(device protocol.DeviceID, prefix stri
 }
 
 func (s *folderDB) AllLocalFilesWithBlocksHash(h []byte) (iter.Seq[db.FileMetadata], func() error) {
-	return iterStructs[db.FileMetadata](s.stmt(`
+	// Scan the rows manually instead of iterStructs/StructScan: the
+	// Scan arguments are in exactly the SELECT column order below
+	// (sequence, name, type, modnanos, size, deleted, localflags) —
+	// keep the SELECT and the Scan in sync.
+	rows, err := s.stmt(`
 		SELECT f.sequence, n.name, f.type, f.modified as modnanos, f.size, f.deleted, f.local_flags as localflags FROM files f
 		INNER JOIN file_names n ON f.name_idx = n.idx
 		WHERE f.device_idx = {{.LocalDeviceIdx}} AND f.blocklist_hash = ?
-	`).Queryx(h))
+	`).Queryx(h)
+	if err != nil {
+		return func(_ func(db.FileMetadata) bool) {}, func() error { return err }
+	}
+
+	var retErr error
+	return func(yield func(db.FileMetadata) bool) {
+		defer rows.Close()
+		for rows.Next() {
+			var m db.FileMetadata
+			if err := rows.Scan(&m.Sequence, &m.Name, &m.Type, &m.ModNanos, &m.Size, &m.Deleted, &m.LocalFlags); err != nil {
+				retErr = err
+				break
+			}
+			if !yield(m) {
+				return
+			}
+		}
+		if err := rows.Err(); err != nil && retErr == nil {
+			retErr = err
+		}
+	}, func() error { return retErr }
 }
 
 func (s *folderDB) AllLocalBlocksWithHash(hash []byte) (iter.Seq[db.BlockMapEntry], func() error) {
@@ -126,12 +151,38 @@ func (s *folderDB) AllLocalBlocksWithHash(hash []byte) (iter.Seq[db.BlockMapEntr
 	// when the hash matches a single file. The LEFT JOIN of the old query
 	// was already dead (WHERE b.hash = ? nulls it), so the result rows
 	// are identical.
-	return iterStructs[db.BlockMapEntry](s.stmt(`
+	//
+	// Scan the rows manually instead of iterStructs/StructScan: the
+	// Scan arguments are in exactly the SELECT column order below
+	// (blocklisthash, blockindex, offset, size, filename) — keep the
+	// SELECT and the Scan in sync.
+	rows, err := s.stmt(`
 		SELECT f.blocklist_hash as blocklisthash, b.idx as blockindex, b.offset, b.size, n.name as filename FROM blocks b
 		CROSS JOIN files f ON f.blocklist_hash = b.blocklist_hash
 		INNER JOIN file_names n ON f.name_idx = n.idx
 		WHERE f.device_idx = {{.LocalDeviceIdx}} AND b.hash = ?
-	`).Queryx(hash))
+	`).Queryx(hash)
+	if err != nil {
+		return func(_ func(db.BlockMapEntry) bool) {}, func() error { return err }
+	}
+
+	var retErr error
+	return func(yield func(db.BlockMapEntry) bool) {
+		defer rows.Close()
+		for rows.Next() {
+			var e db.BlockMapEntry
+			if err := rows.Scan(&e.BlocklistHash, &e.BlockIndex, &e.Offset, &e.Size, &e.FileName); err != nil {
+				retErr = err
+				break
+			}
+			if !yield(e) {
+				return
+			}
+		}
+		if err := rows.Err(); err != nil && retErr == nil {
+			retErr = err
+		}
+	}, func() error { return retErr }
 }
 
 func (s *folderDB) ListDevicesForFolder() ([]protocol.DeviceID, error) {

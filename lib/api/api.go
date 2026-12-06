@@ -774,38 +774,63 @@ func (s *service) getJSMetadata(w http.ResponseWriter, _ *http.Request) {
 		// Service built without New (tests): fall back to computing it.
 		idStr = s.id.String()
 	}
-	meta, _ := json.Marshal(map[string]any{
-		"deviceID":      idStr,
-		"deviceIDShort": s.id.Short().String(),
-		"authenticated": true,
+	meta, _ := json.Marshal(struct {
+		Authenticated bool   `json:"authenticated"`
+		DeviceID      string `json:"deviceID"`
+		DeviceIDShort string `json:"deviceIDShort"`
+	}{
+		Authenticated: true,
+		DeviceID:      idStr,
+		DeviceIDShort: s.id.Short().String(),
 	})
 	w.Header().Set("Content-Type", "application/javascript")
 	fmt.Fprintf(w, "var metadata = %s;\n", meta)
 }
 
 func (*service) getSystemVersion(w http.ResponseWriter, _ *http.Request) {
-	sendJSON(w, map[string]any{
-		"version":     build.Version,
-		"codename":    build.Codename,
-		"longVersion": build.LongVersion,
-		"extra":       build.Extra,
-		"os":          runtime.GOOS,
-		"arch":        runtime.GOARCH,
-		"isBeta":      build.IsBeta,
-		"isCandidate": build.IsCandidate,
-		"isRelease":   build.IsRelease,
-		"date":        build.Date,
-		"tags":        build.TagsList(),
-		"stamp":       build.Stamp,
-		"user":        build.User,
-		"container":   incontainer.Detect(),
+	// Anonymous struct (fields in alphabetical key order, as the map
+	// encoder emitted them) instead of a map envelope: same JSON bytes,
+	// no map building, key sorting or boxing through any.
+	sendJSON(w, struct {
+		Arch        string    `json:"arch"`
+		Codename    string    `json:"codename"`
+		Container   bool      `json:"container"`
+		Date        time.Time `json:"date"`
+		Extra       string    `json:"extra"`
+		IsBeta      bool      `json:"isBeta"`
+		IsCandidate bool      `json:"isCandidate"`
+		IsRelease   bool      `json:"isRelease"`
+		LongVersion string    `json:"longVersion"`
+		Os          string    `json:"os"`
+		Stamp       string    `json:"stamp"`
+		Tags        []string  `json:"tags"`
+		User        string    `json:"user"`
+		Version     string    `json:"version"`
+	}{
+		Arch:        runtime.GOARCH,
+		Codename:    build.Codename,
+		Container:   incontainer.Detect(),
+		Date:        build.Date,
+		Extra:       build.Extra,
+		IsBeta:      build.IsBeta,
+		IsCandidate: build.IsCandidate,
+		IsRelease:   build.IsRelease,
+		LongVersion: build.LongVersion,
+		Os:          runtime.GOOS,
+		Stamp:       build.Stamp,
+		Tags:        build.TagsList(),
+		User:        build.User,
+		Version:     build.Version,
 	})
 }
 
 func (*service) getSystemDebug(w http.ResponseWriter, _ *http.Request) {
-	sendJSON(w, map[string]any{
-		"packages": slogutil.PackageDescrs(),
-		"levels":   slogutil.PackageLevels(),
+	sendJSON(w, struct {
+		Levels   map[string]slog.Level `json:"levels"`
+		Packages map[string]string     `json:"packages"`
+	}{
+		Levels:   slogutil.PackageLevels(),
+		Packages: slogutil.PackageDescrs(),
 	})
 }
 
@@ -864,7 +889,29 @@ func (s *service) getDBCompletion(w http.ResponseWriter, r *http.Request) {
 		}
 		http.Error(w, err.Error(), status)
 	} else {
-		sendJSON(w, comp.Map())
+		// Anonymous struct in place of comp.Map(): same JSON bytes
+		// (fields in alphabetical key order, as the map encoder
+		// emitted them; RemoteState.String() is what its MarshalText
+		// renders), without building the map.
+		sendJSON(w, struct {
+			Completion  float64 `json:"completion"`
+			GlobalBytes int64   `json:"globalBytes"`
+			GlobalItems int     `json:"globalItems"`
+			NeedBytes   int64   `json:"needBytes"`
+			NeedDeletes int     `json:"needDeletes"`
+			NeedItems   int     `json:"needItems"`
+			RemoteState string  `json:"remoteState"`
+			Sequence    int64   `json:"sequence"`
+		}{
+			Completion:  comp.CompletionPct,
+			GlobalBytes: comp.GlobalBytes,
+			GlobalItems: comp.GlobalItems,
+			NeedBytes:   comp.NeedBytes,
+			NeedDeletes: comp.NeedDeletes,
+			NeedItems:   comp.NeedItems,
+			RemoteState: comp.RemoteState.String(),
+			Sequence:    comp.Sequence,
+		})
 	}
 }
 
@@ -941,12 +988,18 @@ func (s *service) getDBNeed(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Convert the struct to a more loose structure, and inject the size.
-	sendJSON(w, map[string]any{
-		"progress": toJsonFileInfoSlice(progress),
-		"queued":   toJsonFileInfoSlice(queued),
-		"rest":     toJsonFileInfoSlice(rest),
-		"page":     page,
-		"perpage":  perpage,
+	sendJSON(w, struct {
+		Page     int            `json:"page"`
+		Perpage  int            `json:"perpage"`
+		Progress []jsonFileInfo `json:"progress"`
+		Queued   []jsonFileInfo `json:"queued"`
+		Rest     []jsonFileInfo `json:"rest"`
+	}{
+		Page:     page,
+		Perpage:  perpage,
+		Progress: toJsonFileInfoSlice(progress),
+		Queued:   toJsonFileInfoSlice(queued),
+		Rest:     toJsonFileInfoSlice(rest),
 	})
 }
 
@@ -969,10 +1022,14 @@ func (s *service) getDBRemoteNeed(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sendJSON(w, map[string]any{
-		"files":   toJsonFileInfoSlice(files),
-		"page":    page,
-		"perpage": perpage,
+	sendJSON(w, struct {
+		Files   []jsonFileInfo `json:"files"`
+		Page    int            `json:"page"`
+		Perpage int            `json:"perpage"`
+	}{
+		Files:   toJsonFileInfoSlice(files),
+		Page:    page,
+		Perpage: perpage,
 	})
 }
 
@@ -989,10 +1046,14 @@ func (s *service) getDBLocalChanged(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sendJSON(w, map[string]any{
-		"files":   toJsonFileInfoSlice(files),
-		"page":    page,
-		"perpage": perpage,
+	sendJSON(w, struct {
+		Files   []jsonFileInfo `json:"files"`
+		Page    int            `json:"page"`
+		Perpage int            `json:"perpage"`
+	}{
+		Files:   toJsonFileInfoSlice(files),
+		Page:    page,
+		Perpage: perpage,
 	})
 }
 
@@ -1054,10 +1115,14 @@ func (s *service) getDBFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sendJSON(w, map[string]any{
-		"global":       jsonFileInfo(gf),
-		"local":        jsonFileInfo(lf),
-		"availability": av,
+	sendJSON(w, struct {
+		Availability []model.Availability `json:"availability"`
+		Global       jsonFileInfo         `json:"global"`
+		Local        jsonFileInfo         `json:"local"`
+	}{
+		Availability: av,
+		Global:       jsonFileInfo(gf),
+		Local:        jsonFileInfo(lf),
 	})
 }
 
@@ -1070,10 +1135,14 @@ func (s *service) getDebugFile(w http.ResponseWriter, r *http.Request) {
 	gf, _, _ := s.model.CurrentGlobalFile(folder, file)
 	av, _ := s.model.Availability(folder, protocol.FileInfo{Name: file}, protocol.BlockInfo{})
 
-	sendJSON(w, map[string]any{
-		"global":       jsonFileInfo(gf),
-		"local":        jsonFileInfo(lf),
-		"availability": av,
+	sendJSON(w, struct {
+		Availability []model.Availability `json:"availability"`
+		Global       jsonFileInfo         `json:"global"`
+		Local        jsonFileInfo         `json:"local"`
+	}{
+		Availability: av,
+		Global:       jsonFileInfo(gf),
+		Local:        jsonFileInfo(lf),
 	})
 }
 
@@ -1180,8 +1249,10 @@ func (s *service) getSystemStatus(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *service) getSystemError(w http.ResponseWriter, _ *http.Request) {
-	sendJSON(w, map[string][]slogutil.Line{
-		"errors": s.guiErrors.Since(time.Time{}),
+	sendJSON(w, struct {
+		Errors []slogutil.Line `json:"errors"`
+	}{
+		Errors: s.guiErrors.Since(time.Time{}),
 	})
 }
 
@@ -1203,8 +1274,10 @@ func (s *service) getSystemLog(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		l.Debugln(err)
 	}
-	sendJSON(w, map[string][]slogutil.Line{
-		"messages": s.systemLog.Since(since),
+	sendJSON(w, struct {
+		Messages []slogutil.Line `json:"messages"`
+	}{
+		Messages: s.systemLog.Since(since),
 	})
 }
 
@@ -1411,7 +1484,11 @@ func (*service) getRandomString(w http.ResponseWriter, r *http.Request) {
 	}
 	str := rand.String(length)
 
-	sendJSON(w, map[string]string{"random": str})
+	sendJSON(w, struct {
+		Random string `json:"random"`
+	}{
+		Random: str,
+	})
 }
 
 func (s *service) getDBIgnores(w http.ResponseWriter, r *http.Request) {
@@ -1420,10 +1497,14 @@ func (s *service) getDBIgnores(w http.ResponseWriter, r *http.Request) {
 	folder := qs.Get("folder")
 
 	lines, patterns, err := s.model.LoadIgnores(folder)
-	sendJSON(w, map[string]any{
-		"ignore":   lines,
-		"expanded": patterns,
-		"error":    errorString(err),
+	sendJSON(w, struct {
+		Error    *string  `json:"error"`
+		Expanded []string `json:"expanded"`
+		Ignore   []string `json:"ignore"`
+	}{
+		Error:    errorString(err),
+		Expanded: patterns,
+		Ignore:   lines,
 	})
 }
 
@@ -1502,10 +1583,18 @@ func (*service) getEvents(w http.ResponseWriter, r *http.Request, eventSub event
 func (*service) getEventMask(evs string) events.EventType {
 	eventMask := DefaultEventMask
 	if evs != "" {
-		eventList := strings.Split(evs, ",")
 		eventMask = 0
-		for _, ev := range eventList {
+		// Manual loop with strings.Cut instead of strings.Split: same
+		// semantics (including empty segments and the trailing empty
+		// segment of a trailing comma), but no []string allocation --
+		// a ~1 MB ?events= value would otherwise allocate ~8 MB.
+		for {
+			ev, rest, found := strings.Cut(evs, ",")
 			eventMask |= events.UnmarshalEventType(strings.TrimSpace(ev))
+			if !found {
+				break
+			}
+			evs = rest
 		}
 	}
 	return eventMask
@@ -1584,13 +1673,18 @@ func (s *service) getSystemUpgrade(w http.ResponseWriter, _ *http.Request) {
 		httpError(w, err)
 		return
 	}
-	res := make(map[string]any)
-	res["running"] = build.Version
-	res["latest"] = rel.Tag
-	res["newer"] = upgrade.CompareVersions(rel.Tag, build.Version) == upgrade.Newer
-	res["majorNewer"] = upgrade.CompareVersions(rel.Tag, build.Version) == upgrade.MajorNewer
-
-	sendJSON(w, res)
+	cmp := upgrade.CompareVersions(rel.Tag, build.Version)
+	sendJSON(w, struct {
+		Latest     string `json:"latest"`
+		MajorNewer bool   `json:"majorNewer"`
+		Newer      bool   `json:"newer"`
+		Running    string `json:"running"`
+	}{
+		Latest:     rel.Tag,
+		MajorNewer: cmp == upgrade.MajorNewer,
+		Newer:      cmp == upgrade.Newer,
+		Running:    build.Version,
+	})
 }
 
 func (*service) getDeviceID(w http.ResponseWriter, r *http.Request) {
@@ -1599,12 +1693,16 @@ func (*service) getDeviceID(w http.ResponseWriter, r *http.Request) {
 	id, err := protocol.DeviceIDFromString(idStr)
 
 	if err == nil {
-		sendJSON(w, map[string]string{
-			"id": id.String(),
+		sendJSON(w, struct {
+			ID string `json:"id"`
+		}{
+			ID: id.String(),
 		})
 	} else {
-		sendJSON(w, map[string]string{
-			"error": err.Error(),
+		sendJSON(w, struct {
+			Error string `json:"error"`
+		}{
+			Error: err.Error(),
 		})
 	}
 }
@@ -1818,11 +1916,16 @@ func (s *service) getFolderErrors(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	sendJSON(w, map[string]any{
-		"folder":  folder,
-		"errors":  errors,
-		"page":    page,
-		"perpage": perpage,
+	sendJSON(w, struct {
+		Errors  []model.FileError `json:"errors"`
+		Folder  string            `json:"folder"`
+		Page    int               `json:"page"`
+		Perpage int               `json:"perpage"`
+	}{
+		Errors:  errors,
+		Folder:  folder,
+		Page:    page,
+		Perpage: perpage,
 	})
 }
 

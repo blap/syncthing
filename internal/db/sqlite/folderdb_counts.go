@@ -23,12 +23,28 @@ type countsRow struct {
 }
 
 func (s *folderDB) CountLocal(device protocol.DeviceID) (db.Counts, error) {
-	var res []countsRow
-	if err := s.stmt(`
+	// Scan the rows manually instead of Select: reflection per row
+	// costs more than the few rows in this table. The Scan arguments
+	// are in exactly the SELECT column order below (type, count, size,
+	// local_flags, deleted) — keep the SELECT and the Scan in sync.
+	rows, err := s.stmt(`
 		SELECT s.type, s.count, s.size, s.local_flags, s.deleted FROM counts s
 		INNER JOIN devices d ON d.idx = s.device_idx
 		WHERE d.device_id = ? AND s.local_flags & {{.FlagLocalIgnored}} = 0
-	`).Select(&res, device.String()); err != nil {
+	`).Queryx(device.String())
+	if err != nil {
+		return db.Counts{}, wrap(err)
+	}
+	defer rows.Close()
+	var res []countsRow
+	for rows.Next() {
+		var r countsRow
+		if err := rows.Scan(&r.Type, &r.Count, &r.Size, &r.LocalFlags, &r.Deleted); err != nil {
+			return db.Counts{}, wrap(err)
+		}
+		res = append(res, r)
+	}
+	if err := rows.Err(); err != nil {
 		return db.Counts{}, wrap(err)
 	}
 	return summarizeCounts(res), nil
@@ -42,24 +58,48 @@ func (s *folderDB) CountNeed(device protocol.DeviceID) (db.Counts, error) {
 }
 
 func (s *folderDB) CountGlobal() (db.Counts, error) {
-	var res []countsRow
-	err := s.stmt(`
+	// Manual Scan instead of Select, same as CountLocal.
+	rows, err := s.stmt(`
 		SELECT s.type, s.count, s.size, s.local_flags, s.deleted FROM counts s
 		WHERE s.local_flags & {{.FlagLocalGlobal}} != 0 AND s.local_flags & {{.LocalInvalidFlags}} = 0
-	`).Select(&res)
+	`).Queryx()
 	if err != nil {
+		return db.Counts{}, wrap(err)
+	}
+	defer rows.Close()
+	var res []countsRow
+	for rows.Next() {
+		var r countsRow
+		if err := rows.Scan(&r.Type, &r.Count, &r.Size, &r.LocalFlags, &r.Deleted); err != nil {
+			return db.Counts{}, wrap(err)
+		}
+		res = append(res, r)
+	}
+	if err := rows.Err(); err != nil {
 		return db.Counts{}, wrap(err)
 	}
 	return summarizeCounts(res), nil
 }
 
 func (s *folderDB) CountReceiveOnlyChanged() (db.Counts, error) {
-	var res []countsRow
-	err := s.stmt(`
+	// Manual Scan instead of Select, same as CountLocal.
+	rows, err := s.stmt(`
 		SELECT s.type, s.count, s.size, s.local_flags, s.deleted FROM counts s
 		WHERE local_flags & {{.FlagLocalReceiveOnly}} != 0
-	`).Select(&res)
+	`).Queryx()
 	if err != nil {
+		return db.Counts{}, wrap(err)
+	}
+	defer rows.Close()
+	var res []countsRow
+	for rows.Next() {
+		var r countsRow
+		if err := rows.Scan(&r.Type, &r.Count, &r.Size, &r.LocalFlags, &r.Deleted); err != nil {
+			return db.Counts{}, wrap(err)
+		}
+		res = append(res, r)
+	}
+	if err := rows.Err(); err != nil {
 		return db.Counts{}, wrap(err)
 	}
 	return summarizeCounts(res), nil
@@ -67,13 +107,24 @@ func (s *folderDB) CountReceiveOnlyChanged() (db.Counts, error) {
 
 func (s *folderDB) needSizeLocal() (db.Counts, error) {
 	// The need size for the local device is the sum of entries with the
-	// need bit set.
-	var res []countsRow
-	err := s.stmt(`
+	// need bit set. Manual Scan instead of Select, same as CountLocal.
+	rows, err := s.stmt(`
 		SELECT s.type, s.count, s.size, s.local_flags, s.deleted FROM counts s
 		WHERE s.local_flags & {{.FlagLocalNeeded}} != 0
-	`).Select(&res)
+	`).Queryx()
 	if err != nil {
+		return db.Counts{}, wrap(err)
+	}
+	defer rows.Close()
+	var res []countsRow
+	for rows.Next() {
+		var r countsRow
+		if err := rows.Scan(&r.Type, &r.Count, &r.Size, &r.LocalFlags, &r.Deleted); err != nil {
+			return db.Counts{}, wrap(err)
+		}
+		res = append(res, r)
+	}
+	if err := rows.Err(); err != nil {
 		return db.Counts{}, wrap(err)
 	}
 	return summarizeCounts(res), nil

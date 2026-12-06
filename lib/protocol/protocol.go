@@ -202,6 +202,24 @@ type rawConnection struct {
 	compression           Compression
 	startStopMut          sync.Mutex // start and stop must be serialized
 
+	// Pooled message shells and headers for the receive path, plus
+	// pooled done channels for handleRequest. The pools are keyed by
+	// bep.MessageType (0-7, contiguous): proto.Unmarshal resets a
+	// shell before decoding, and the wire conversions only alias the
+	// byte slices, so a shell is dead once the dispatcher loop has
+	// converted the message. A pooled done channel is always empty
+	// when returned (exactly one value is sent per use, and the
+	// receiver takes it before the Put), and the channels are
+	// signalled by sending a value, never by closing: a closed
+	// channel stays readable forever and would wake the next user
+	// spuriously. The done channels are always cap 1: the send()
+	// failure path signals while handleRequest is still inside
+	// send() and not yet receiving, so an unbuffered channel would
+	// deadlock there.
+	msgPools [8]sync.Pool
+	hdrPool  sync.Pool
+	donePool sync.Pool
+
 	loopWG sync.WaitGroup // Need to ensure no leftover routines in testing
 }
 
@@ -211,8 +229,12 @@ type asyncResult struct {
 }
 
 type asyncMessage struct {
-	msg  proto.Message
-	done chan struct{} // done closes when we're done sending the message
+	msg proto.Message
+	// done receives one value when we're done sending the message.
+	// Signalled by sending a value, never by closing: the channel
+	// may come from a pool (see handleRequest), and a closed
+	// channel stays readable forever.
+	done chan struct{}
 }
 
 const (
@@ -550,6 +572,15 @@ func (c *rawConnection) dispatcherLoop() (err error) {
 		if err != nil {
 			return newHandleError(err, msgContext())
 		}
+		// Return the message shell to the pool. This must come after
+		// the error return above: msgContext() reads the shell, and
+		// once the shell is back in the pool the reader loop may
+		// reuse it concurrently. The conversions above have copied
+		// out everything the model keeps (they only alias byte
+		// slices), so nothing retains the shell itself. Error
+		// returns inside the switch skip the Put; that only loses
+		// a reuse.
+		c.msgPools[typeOf(msg)].Put(msg)
 	}
 }
 
@@ -558,6 +589,9 @@ func (c *rawConnection) readMessage(fourByteBuf []byte) (proto.Message, error) {
 	if err != nil {
 		return nil, err
 	}
+	// The header is only read by readMessageAfterHeader below; return
+	// it to the pool once that returns.
+	defer c.hdrPool.Put(hdr)
 
 	return c.readMessageAfterHeader(hdr, fourByteBuf)
 }
@@ -615,10 +649,21 @@ func (c *rawConnection) readMessageAfterHeader(hdr *bep.Header, fourByteBuf []by
 	case bep.MessageCompression_MESSAGE_COMPRESSION_LZ4:
 		// The decompressed size is the first 4 bytes of the payload;
 		// apply the same per-type cap before lz4Decompress allocates
-		// a buffer of that size.
+		// a buffer of that size. The size is also bounded by the
+		// maximum expansion ratio of the lz4 block format: no
+		// legitimate block expands more than 255:1 (each extension
+		// byte adds at most 255 match bytes; the worst real case
+		// measured is 253.4:1 for 1 MiB of zeros), so a claim above
+		// 255*(msgLen-4) is a decompression bomb, not real data.
+		// The per-type cap still applies on top.
 		if len(buf) >= 4 {
-			if decompLen := binary.BigEndian.Uint32(buf); int(decompLen) > msgLenCap {
-				return nil, fmt.Errorf("decompressed message len %d exceeds maximum %d", decompLen, msgLenCap)
+			decompLen := binary.BigEndian.Uint32(buf)
+			decompCap := uint64(msgLenCap)
+			if ratioCap := 255 * uint64(int64(msgLen)-4); ratioCap < decompCap {
+				decompCap = ratioCap
+			}
+			if uint64(decompLen) > decompCap {
+				return nil, fmt.Errorf("decompressed message len %d exceeds maximum %d", decompLen, decompCap)
 			}
 		}
 		decomp, err := lz4Decompress(buf)
@@ -643,9 +688,24 @@ func (c *rawConnection) readMessageAfterHeader(hdr *bep.Header, fourByteBuf []by
 		metricDeviceRecvDecompressedBytes.WithLabelValues(c.idString).Add(float64(4 + len(buf)))
 	}
 
-	msg, err := newMessage(hdr.Type)
-	if err != nil {
-		return nil, err
+	// The shell comes from the pool when one is available;
+	// proto.Unmarshal resets it before decoding, so no residue of
+	// the previous message survives, and newMessage stays as the
+	// fallback for a cold pool or an unknown type (which
+	// readMessageAfterHeader must still reject with
+	// errUnknownMessage, as the reader loop relies on it).
+	var msg proto.Message
+	if t := hdr.Type; t >= 0 && int(t) < len(c.msgPools) {
+		if v := c.msgPools[t].Get(); v != nil {
+			msg = v.(proto.Message)
+		}
+	}
+	if msg == nil {
+		var err error
+		msg, err = newMessage(hdr.Type)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if err := proto.Unmarshal(buf, msg); err != nil {
 		return nil, fmt.Errorf("unmarshalling message: %w", err)
@@ -726,8 +786,13 @@ func (c *rawConnection) readHeader(fourByteBuf []byte) (*bep.Header, error) {
 		return nil, fmt.Errorf("reading header: %w", err)
 	}
 
-	var hdr bep.Header
-	err := proto.Unmarshal(buf, &hdr)
+	var hdr *bep.Header
+	if v := c.hdrPool.Get(); v != nil {
+		hdr = v.(*bep.Header)
+	} else {
+		hdr = new(bep.Header)
+	}
+	err := proto.Unmarshal(buf, hdr)
 	if err != nil {
 		return nil, fmt.Errorf("unmarshalling header: %w", err)
 	}
@@ -738,7 +803,7 @@ func (c *rawConnection) readHeader(fourByteBuf []byte) (*bep.Header, error) {
 		metricDeviceRecvDecompressedBytes.WithLabelValues(c.idString).Add(float64(2 + len(buf)))
 	}
 
-	return &hdr, nil
+	return hdr, nil
 }
 
 func (c *rawConnection) handleIndex(im *Index) error {
@@ -865,7 +930,20 @@ func (c *rawConnection) handleRequest(req *Request) {
 		c.send(context.Background(), resp.toWire(), nil)
 		return
 	}
-	done := make(chan struct{})
+	// The done channel comes from the pool: it is always empty when
+	// returned (exactly one value is sent per use, and it is
+	// received below before the Put), and it is signalled by
+	// sending a value, never by closing -- a closed channel stays
+	// readable forever and would wake the next user spuriously. It
+	// is always cap 1: the send() failure path signals while this
+	// function is still inside send() and not yet receiving, so an
+	// unbuffered channel would deadlock there.
+	var done chan struct{}
+	if v := c.donePool.Get(); v != nil {
+		done = v.(chan struct{})
+	} else {
+		done = make(chan struct{}, 1)
+	}
 	resp := &Response{
 		ID:   req.ID,
 		Data: res.Data(),
@@ -873,6 +951,7 @@ func (c *rawConnection) handleRequest(req *Request) {
 	}
 	c.send(context.Background(), resp.toWire(), done)
 	<-done
+	c.donePool.Put(done)
 	res.Close()
 }
 
@@ -894,7 +973,12 @@ func (c *rawConnection) send(ctx context.Context, msg proto.Message, done chan s
 	case <-ctx.Done():
 	}
 	if done != nil {
-		close(done)
+		// Signal by sending a value, never by closing: this
+		// channel may be pooled (see handleRequest), and a closed
+		// channel stays readable forever. The channel is cap 1,
+		// so this never blocks even though the receiver is still
+		// inside send() on this path.
+		done <- struct{}{}
 	}
 	return false
 }
@@ -909,7 +993,7 @@ func (c *rawConnection) writerLoop() {
 		}
 	case hm := <-c.closeBox:
 		_ = c.writeMessage(hm.msg)
-		close(hm.done)
+		hm.done <- struct{}{}
 		return
 	case <-c.closed:
 		return
@@ -920,7 +1004,7 @@ func (c *rawConnection) writerLoop() {
 		select {
 		case hm := <-c.closeBox:
 			_ = c.writeMessage(hm.msg)
-			close(hm.done)
+			hm.done <- struct{}{}
 			return
 		case <-c.closed:
 			return
@@ -936,7 +1020,7 @@ func (c *rawConnection) writerLoop() {
 		case hm := <-c.outbox:
 			err := c.writeMessage(hm.msg)
 			if hm.done != nil {
-				close(hm.done)
+				hm.done <- struct{}{}
 			}
 			if err != nil {
 				c.internalClose(err)
@@ -945,7 +1029,7 @@ func (c *rawConnection) writerLoop() {
 
 		case hm := <-c.closeBox:
 			_ = c.writeMessage(hm.msg)
-			close(hm.done)
+			hm.done <- struct{}{}
 			return
 
 		case <-c.closed:
@@ -1314,7 +1398,13 @@ func (c *rawConnection) Close(err error) {
 		err = ErrClosed
 	}
 	c.sendCloseOnce.Do(func() {
-		done := make(chan struct{})
+		// Cap 1, like the pooled done channels: the writer loop
+		// signals by sending a value, and Close may already have
+		// stopped receiving (timeout, or c.closed) by the time the
+		// write finishes -- with an unbuffered channel the writer
+		// loop would block forever there. This channel is fresh
+		// (never pooled), only the signalling protocol is shared.
+		done := make(chan struct{}, 1)
 		timeout := time.NewTimer(CloseTimeout)
 		select {
 		case c.closeBox <- asyncMessage{&bep.Close{Reason: err.Error()}, done}:

@@ -129,6 +129,70 @@ func (s *folderDB) Update(device protocol.DeviceID, fs []protocol.FileInfo, opti
 		}
 	}
 
+	// Reject a remote sequence that the database already attributes to
+	// a different file name: without this, the INSERT OR REPLACE below
+	// conflicts on the (device, remote_sequence) unique index and
+	// silently deletes the other file's row (with its fileinfo),
+	// while the recalc only runs for the names in this batch. The
+	// same name re-announced with the same sequence is fine. This
+	// runs before the loop, so no row of this batch is inserted yet.
+	// (Do NOT fix this by changing OR REPLACE to ON CONFLICT: that
+	// would keep the old local sequence and the indexids_seq trigger,
+	// which only fires AFTER INSERT, would not advance the sequence.)
+	if device != protocol.LocalDeviceID && len(fs) > 0 {
+		seqNames := make(map[int64]string, len(fs))
+		for _, f := range fs {
+			if _, ok := seqNames[f.Sequence]; !ok {
+				seqNames[f.Sequence] = osutil.NormalizedFilename(f.Name)
+			}
+		}
+		seqs := make([]int64, 0, len(seqNames))
+		for seq := range seqNames {
+			seqs = append(seqs, seq)
+		}
+		const remoteSeqCheckChunk = 900
+		for start := 0; start < len(seqs); start += remoteSeqCheckChunk {
+			end := min(start+remoteSeqCheckChunk, len(seqs))
+			var sb strings.Builder
+			sb.WriteString("SELECT remote_sequence, name_idx FROM files WHERE device_idx = ? AND remote_sequence IN (")
+			args := make([]any, 0, end-start+1)
+			args = append(args, deviceIdx)
+			for i := start; i < end; i++ {
+				if i > start {
+					sb.WriteString(", ")
+				}
+				sb.WriteString("?")
+				args = append(args, seqs[i])
+			}
+			sb.WriteString(")")
+			//nolint:sqlclosecheck
+			chkStmt, err := txp.Preparex(sb.String())
+			if err != nil {
+				return wrap(err, "prepare check remote sequences")
+			}
+			rows, err := chkStmt.Queryx(args...)
+			if err != nil {
+				return wrap(err, "check remote sequences")
+			}
+			for rows.Next() {
+				var seq, nameIdx int64
+				if err := rows.Scan(&seq, &nameIdx); err != nil {
+					rows.Close()
+					return wrap(err, "check remote sequences")
+				}
+				if want, ok := nameIdxs[seqNames[seq]]; !ok || want != nameIdx {
+					rows.Close()
+					return fmt.Errorf("duplicate remote sequence number %d for %q", seq, seqNames[seq])
+				}
+			}
+			if err := rows.Err(); err != nil {
+				rows.Close()
+				return wrap(err, "check remote sequences")
+			}
+			rows.Close()
+		}
+	}
+
 	//nolint:sqlclosecheck
 	insertFileStmt, err := txp.Preparex(`
 		INSERT OR REPLACE INTO files (device_idx, remote_sequence, type, modified, size, deleted, local_flags, blocklist_hash, name_idx, version_idx, num_blocks)

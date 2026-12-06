@@ -132,6 +132,25 @@ type sendReceiveFolder struct {
 	writeLimiter       *semaphore.Semaphore
 
 	tempPullErrors map[string]string // pull errors that might be just transient
+
+	// pendingPull carries, per file, the inputs processNeeded already
+	// computed so handleFile and copierRoutine don't query the
+	// database for the same file a second time: the local file
+	// (cur) fetched in the need loop, and the availability checked
+	// in the queue loop. Entries are written by processNeeded,
+	// read (and, in copierRoutine, deleted) by the workers, and
+	// dropped at the start of the next processNeeded: pullerIteration
+	// waits for all workers of the previous iteration before
+	// returning, so no reader of the previous iteration's entries
+	// can still be running when they are cleared. Files that never
+	// reach copierRoutine (rename shortcut, no space, cancelled
+	// context) leave one entry behind until the next cleanup.
+	pendingPull map[string]struct {
+		avail  []Availability
+		cur    protocol.FileInfo
+		hasCur bool
+	}
+	pendingPullMut sync.Mutex
 }
 
 func newSendReceiveFolder(model *model, ignores *ignore.Matcher, cfg config.FolderConfiguration, ver versioner.Versioner, evLogger events.Logger, ioLimiter *semaphore.Semaphore) service {
@@ -318,6 +337,22 @@ func (f *sendReceiveFolder) processNeeded(ctx context.Context, dbUpdateChan chan
 	fileDeletions := map[string]protocol.FileInfo{}
 	buckets := map[string][]protocol.FileInfo{}
 
+	// Drop any entries left over from the previous iteration (files
+	// that never reached copierRoutine). The workers of the previous
+	// iteration have all finished by now, so no reader can still be
+	// running; see pendingPull.
+	f.pendingPullMut.Lock()
+	if f.pendingPull == nil {
+		f.pendingPull = map[string]struct {
+			avail  []Availability
+			cur    protocol.FileInfo
+			hasCur bool
+		}{}
+	} else {
+		clear(f.pendingPull)
+	}
+	f.pendingPullMut.Unlock()
+
 	// Iterate the list of items that we need and sort them into piles.
 	// Regular files to pull goes into the file queue, everything else
 	// (directories, symlinks and deletes) goes into the "process directly"
@@ -393,6 +428,13 @@ loop:
 			if err != nil {
 				return nil, nil, err
 			}
+			// Remember the local file for handleFile below, so it
+			// doesn't fetch it from the database a second time.
+			f.pendingPullMut.Lock()
+			entry := f.pendingPull[file.Name]
+			entry.cur, entry.hasCur = curFile, hasCurFile
+			f.pendingPull[file.Name] = entry
+			f.pendingPullMut.Unlock()
 			if hasCurFile && curFile.Type == file.Type && file.BlocksEqual(curFile) {
 				// We are supposed to copy the entire file, and then fetch nothing. We
 				// are only updating metadata, so we don't actually *need* to make the
@@ -509,6 +551,15 @@ nextFile:
 			f.queue.Done(fileName)
 			continue
 		}
+
+		// Remember the availability for copierRoutine below, so it
+		// doesn't compute it from the database a second time. The
+		// entry was written in the need loop above.
+		f.pendingPullMut.Lock()
+		entry := f.pendingPull[fi.Name]
+		entry.avail = devices
+		f.pendingPull[fi.Name] = entry
+		f.pendingPullMut.Unlock()
 
 		// Verify we have space to handle the file before we start
 		// creating temp files etc.
@@ -1179,9 +1230,23 @@ func (f *sendReceiveFolder) renameFile(cur, source, target protocol.FileInfo, db
 // handleFile queues the copies and pulls as necessary for a single new or
 // changed file.
 func (f *sendReceiveFolder) handleFile(ctx context.Context, file protocol.FileInfo, copyChan chan<- copyBlocksState) error {
-	curFile, hasCurFile, err := f.model.sdb.GetDeviceFile(f.folderID, protocol.LocalDeviceID, file.Name)
-	if err != nil {
-		return err
+	// Reuse the local file processNeeded fetched for this file instead
+	// of querying the database a second time. The entry is always
+	// present when called from processNeeded; fall back to the
+	// database for any other caller.
+	var curFile protocol.FileInfo
+	var hasCurFile bool
+	f.pendingPullMut.Lock()
+	entry, ok := f.pendingPull[file.Name]
+	f.pendingPullMut.Unlock()
+	if ok {
+		curFile, hasCurFile = entry.cur, entry.hasCur
+	} else {
+		var err error
+		curFile, hasCurFile, err = f.model.sdb.GetDeviceFile(f.folderID, protocol.LocalDeviceID, file.Name)
+		if err != nil {
+			return err
+		}
 	}
 
 	// Count blocks already present in the current file, using the same
@@ -1444,7 +1509,28 @@ func (f *sendReceiveFolder) copierRoutine(ctx context.Context, in <-chan copyBlo
 		// Compute the file-level availability once per file; pullBlock
 		// reuses it for every block instead of querying the database
 		// again, only the temporary availability varies per block.
-		state.fileAvailability = f.model.fileAvailability(f.FolderConfiguration, state.file)
+		// Skip the query when there are no blocks to pull or copy:
+		// pullBlock only runs for blocks in state.blocks, and its
+		// refresh recomputes the availability from scratch when the
+		// candidates run out, so nothing ever reads the snapshot.
+		if len(state.blocks) > 0 {
+			// Reuse the availability processNeeded computed for this
+			// file instead of querying the database a second time,
+			// and consume the entry: no later stage needs it. Fall
+			// back to the database for any state that did not come
+			// through processNeeded.
+			f.pendingPullMut.Lock()
+			entry, ok := f.pendingPull[state.file.Name]
+			if ok {
+				delete(f.pendingPull, state.file.Name)
+			}
+			f.pendingPullMut.Unlock()
+			if ok {
+				state.fileAvailability = entry.avail
+			} else {
+				state.fileAvailability = f.model.fileAvailability(f.FolderConfiguration, state.file)
+			}
+		}
 
 	blocks:
 		for _, block := range state.blocks {

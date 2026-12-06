@@ -51,13 +51,21 @@ func (c *configMuxBuilder) registerConfigDeprecated(path string) {
 
 func (c *configMuxBuilder) registerConfigInsync(path string) {
 	c.HandlerFunc(http.MethodGet, path, func(w http.ResponseWriter, _ *http.Request) {
-		sendJSON(w, map[string]bool{"configInSync": !c.cfg.RequiresRestart()})
+		sendJSON(w, struct {
+			ConfigInSync bool `json:"configInSync"`
+		}{
+			ConfigInSync: !c.cfg.RequiresRestart(),
+		})
 	})
 }
 
 func (c *configMuxBuilder) registerConfigRequiresRestart(path string) {
 	c.HandlerFunc(http.MethodGet, path, func(w http.ResponseWriter, _ *http.Request) {
-		sendJSON(w, map[string]bool{"requiresRestart": c.cfg.RequiresRestart()})
+		sendJSON(w, struct {
+			RequiresRestart bool `json:"requiresRestart"`
+		}{
+			RequiresRestart: c.cfg.RequiresRestart(),
+		})
 	})
 }
 
@@ -70,6 +78,13 @@ func (c *configMuxBuilder) registerFolders(path string) {
 		data, err := unmarshalToRawMessages(r.Body)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if len(data) > maxConfigListElements {
+			// Reject before the make below: a 1 MiB body of ~210k nulls
+			// would otherwise allocate a ~94 MB slice of
+			// FolderConfigurations (448 B each) before validation.
+			http.Error(w, "too many folders (limit 10000)", http.StatusBadRequest)
 			return
 		}
 		folders := make([]config.FolderConfiguration, len(data))
@@ -105,6 +120,13 @@ func (c *configMuxBuilder) registerDevices(path string) {
 		data, err := unmarshalToRawMessages(r.Body)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if len(data) > maxConfigListElements {
+			// Reject before the make below: a 1 MiB body of ~210k nulls
+			// would otherwise allocate a ~58 MB slice of
+			// DeviceConfigurations (280 B each) before validation.
+			http.Error(w, "too many devices (limit 10000)", http.StatusBadRequest)
 			return
 		}
 		devices := make([]config.DeviceConfiguration, len(data))
@@ -326,6 +348,39 @@ func (c *configMuxBuilder) adjustConfig(w http.ResponseWriter, r *http.Request) 
 		http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
 		return
 	}
+	// Count the folders/devices before decoding the whole config:
+	// config.ReadJSON allocates a full FolderConfiguration (448 B) /
+	// DeviceConfiguration (280 B) per element, so a 1 MiB body of ~210k
+	// nulls would transiently allocate ~677 MB before validation
+	// rejects it. Counting the raw elements first bounds that to the
+	// RawMessage slice (~29 MB). The same cap applies to the device
+	// list nested inside each folder.
+	var rawLists struct {
+		Folders []json.RawMessage `json:"folders"`
+		Devices []json.RawMessage `json:"devices"`
+	}
+	if err := json.Unmarshal(bs, &rawLists); err != nil {
+		// Malformed JSON: ReadJSON below would fail too.
+		slog.Error("Failed to decode posted config", slogutil.Error(err))
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if len(rawLists.Folders) > maxConfigListElements || len(rawLists.Devices) > maxConfigListElements {
+		http.Error(w, "too many folders or devices (limit 10000)", http.StatusBadRequest)
+		return
+	}
+	for _, rawFolder := range rawLists.Folders {
+		var rawDevices struct {
+			Devices []json.RawMessage `json:"devices"`
+		}
+		if err := json.Unmarshal(rawFolder, &rawDevices); err != nil {
+			continue // ReadJSON below reports malformed folders.
+		}
+		if len(rawDevices.Devices) > maxConfigListElements {
+			http.Error(w, "too many devices in folder (limit 10000)", http.StatusBadRequest)
+			return
+		}
+	}
 	to, err := config.ReadJSON(bytes.NewReader(bs), c.id)
 	if err != nil {
 		slog.Error("Failed to decode posted config", slogutil.Error(err))
@@ -453,6 +508,12 @@ func (c *configMuxBuilder) adjustLDAP(w http.ResponseWriter, r *http.Request, ld
 	}
 	c.finish(w, waiter)
 }
+
+// maxConfigListElements caps the number of folders/devices a single
+// config PUT may carry, and the number of devices inside one folder.
+// 10000 is 10-100x above any real configuration; the cap exists to bound
+// the transient allocation of decoding a 1 MiB body (see the call sites).
+const maxConfigListElements = 10000
 
 // Unmarshals the content of the given body and stores it in to (i.e. to must be a pointer).
 func unmarshalTo(body io.ReadCloser, to any) error {

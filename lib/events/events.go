@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"slices"
 	"sync"
 	"time"
 
@@ -531,6 +532,19 @@ func (s *bufferedSubscription) Since(id int, into []Event, timeout time.Duration
 			}
 		}
 	}
+
+	// Pre-grow into once: at most min(cur-id, len(buf)) events can
+	// follow, since SubscriptionIDs are consecutive and the ring holds
+	// len(buf) events. Without this the appends below grow by doublings
+	// (1, 2, 4, ...), allocating and copying at each step. The cap can
+	// over-allocate slightly when ring slots hold stale events, bounded
+	// by the ring size. A wrapped (negative) difference means every
+	// slot qualifies, i.e. the full ring.
+	n := s.cur - id
+	if n < 0 || n > len(s.buf) {
+		n = len(s.buf)
+	}
+	into = slices.Grow(into, n)
 
 	for i := s.next; i < len(s.buf); i++ {
 		if s.buf[i].SubscriptionID > id {

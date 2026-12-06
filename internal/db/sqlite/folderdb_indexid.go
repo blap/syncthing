@@ -18,13 +18,22 @@ import (
 
 func (s *folderDB) GetIndexID(device protocol.DeviceID) (protocol.IndexID, error) {
 	// Try a fast read-only query to begin with. If it does not find the ID
-	// we'll do the full thing under a lock.
+	// we'll do the full thing under a lock. The local device is probed
+	// by the cached localDeviceIdx instead of joining devices and
+	// formatting the device ID string per call.
 	var indexID string
-	err := s.stmt(`
-		SELECT i.index_id FROM indexids i
-		INNER JOIN devices d ON d.idx  = i.device_idx
-		WHERE d.device_id = ?
-	`).Get(&indexID, device.String())
+	var err error
+	if device == protocol.LocalDeviceID {
+		err = s.stmt(`
+			SELECT index_id FROM indexids WHERE device_idx = {{.LocalDeviceIdx}}
+		`).Get(&indexID)
+	} else {
+		err = s.stmt(`
+			SELECT i.index_id FROM indexids i
+			INNER JOIN devices d ON d.idx  = i.device_idx
+			WHERE d.device_id = ?
+		`).Get(&indexID, device.String())
+	}
 	if err == nil && indexID != "" {
 		idx, err := indexIDFromHex(indexID)
 		return idx, wrap(err, "select")

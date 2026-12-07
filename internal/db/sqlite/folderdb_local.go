@@ -319,8 +319,12 @@ func (s *folderDB) ListDevicesForFolder() ([]protocol.DeviceID, error) {
 		// DeviceIDFromString is pure, so the parse is memoized
 		// in folderDB with no invalidation.
 		if cached, ok := s.deviceIDCache.Load(devStr); ok {
-			devs[i] = cached.(protocol.DeviceID)
-			continue
+			if d, ok := cached.(protocol.DeviceID); ok {
+				devs[i] = d
+				continue
+			}
+			// Unreachable in practice: only protocol.DeviceID values
+			// are ever stored. Fall through and re-parse below.
 		}
 		d, err := protocol.DeviceIDFromString(devStr)
 		if err != nil {

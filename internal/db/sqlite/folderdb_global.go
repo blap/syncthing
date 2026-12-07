@@ -88,8 +88,12 @@ func (s *folderDB) GetGlobalAvailability(file string) ([]protocol.DeviceID, erro
 		// DeviceIDFromString is pure, so the parse is memoized
 		// in folderDB with no invalidation.
 		if cached, ok := s.deviceIDCache.Load(devStr); ok {
-			devs = append(devs, cached.(protocol.DeviceID))
-			continue
+			if d, ok := cached.(protocol.DeviceID); ok {
+				devs = append(devs, d)
+				continue
+			}
+			// Unreachable in practice: only protocol.DeviceID values
+			// are ever stored. Fall through and re-parse below.
 		}
 		d, err := protocol.DeviceIDFromString(devStr)
 		if err != nil {

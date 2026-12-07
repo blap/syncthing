@@ -2276,11 +2276,12 @@ func (f jsonFileInfo) MarshalJSON() ([]byte, error) {
 			i++
 			continue
 		}
-		if r == '\u2028' {
+		switch r {
+		case '\u2028':
 			buf = append(buf, `\u2028`...)
-		} else if r == '\u2029' {
+		case '\u2029':
 			buf = append(buf, `\u2029`...)
-		} else {
+		default:
 			buf = append(buf, pf.Name[i:i+size]...)
 		}
 		i += size

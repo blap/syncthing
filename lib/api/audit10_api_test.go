@@ -16,6 +16,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/syncthing/syncthing/internal/slogutil"
 	"github.com/syncthing/syncthing/lib/protocol"
@@ -50,9 +51,28 @@ func audit10FileInfo(name string) protocol.FileInfo {
 
 func audit10CompareMarshalJSON(t *testing.T, fi protocol.FileInfo) {
 	t.Helper()
-	wantStruct := fileIntfJSONMap(fi)
+	// The manual escaper replaces each invalid UTF-8 byte with \ufffd,
+	// like encoding/json did through Go 1.26. Go 1.27's encoding/json
+	// passes invalid bytes through raw, so the reference must be built
+	// from the sanitized name for the comparison to be
+	// toolchain-independent; for valid names this changes nothing.
+	// Note the second step: json.Marshal never escapes a U+FFFD rune,
+	// it writes it raw, while the manual escaper writes the six-byte
+	// escape \ufffd — so the reference's literal U+FFFD bytes (which
+	// can only come from the sanitized name here) are rewritten to
+	// the escape form. Exact for these fixtures: no other field
+	// contains U+FFFD.
+	ref := fi
+	invalid := !utf8.ValidString(fi.Name)
+	if invalid {
+		ref.Name = audit10SanitizeName(fi.Name)
+	}
+	wantStruct := fileIntfJSONMap(ref)
 	wantStruct.NumBlocks = len(fi.Blocks)
 	want, wantErr := json.Marshal(wantStruct)
+	if invalid {
+		want = bytes.ReplaceAll(want, []byte("\uFFFD"), []byte(`\ufffd`))
+	}
 	got, gotErr := json.Marshal(jsonFileInfo(fi))
 	if wantErr != nil || gotErr != nil {
 		t.Fatalf("unexpected error: old=%v new=%v", wantErr, gotErr)
@@ -60,6 +80,28 @@ func audit10CompareMarshalJSON(t *testing.T, fi protocol.FileInfo) {
 	if !bytes.Equal(got, want) {
 		t.Fatalf("JSON differs:\n got: %s\nwant: %s", got, want)
 	}
+}
+
+// audit10SanitizeName replaces each invalid UTF-8 byte with U+FFFD,
+// mirroring the manual escaper in jsonFileInfo.MarshalJSON (and
+// encoding/json through Go 1.26).
+func audit10SanitizeName(s string) string {
+	if utf8.ValidString(s) {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError && size == 1 {
+			b.WriteString("\ufffd")
+			i++
+			continue
+		}
+		b.WriteString(s[i : i+size])
+		i += size
+	}
+	return b.String()
 }
 
 func TestAudit10MarshalJSONNameEquivalence(t *testing.T) {

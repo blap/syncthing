@@ -12,7 +12,6 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/syncthing/syncthing/internal/itererr"
 	"github.com/syncthing/syncthing/lib/protocol"
 )
 
@@ -131,27 +130,34 @@ func (s *folderDB) GetDeviceSequence(device protocol.DeviceID) (int64, error) {
 }
 
 func (s *folderDB) RemoteSequences() (map[protocol.DeviceID]int64, error) {
-	type row struct {
-		Device string
-		Seq    int64
-	}
-
-	it, errFn := iterStructs[row](s.stmt(`
+	// Scan the rows manually instead of iterStructs/StructScan: the
+	// reflection costs a few bytes per call here. Keep the SELECT and
+	// the Scan in sync.
+	rows, err := s.stmt(`
 		SELECT d.device_id AS device, i.sequence AS seq FROM indexids i
 		INNER JOIN devices d ON d.idx = i.device_idx
 		WHERE i.device_idx != {{.LocalDeviceIdx}}
-	`).Queryx())
+	`).Queryx()
+	if err != nil {
+		return nil, wrap(err)
+	}
+	defer rows.Close()
 
 	res := make(map[protocol.DeviceID]int64)
-	for row, err := range itererr.Zip(it, errFn) {
-		if err != nil {
+	for rows.Next() {
+		var device string
+		var seq int64
+		if err := rows.Scan(&device, &seq); err != nil {
 			return nil, wrap(err)
 		}
-		dev, err := protocol.DeviceIDFromString(row.Device)
+		dev, err := protocol.DeviceIDFromString(device)
 		if err != nil {
 			return nil, wrap(err, "device ID")
 		}
-		res[dev] = row.Seq
+		res[dev] = seq
+	}
+	if err := rows.Err(); err != nil {
+		return nil, wrap(err)
 	}
 	return res, nil
 }

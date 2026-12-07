@@ -1249,19 +1249,6 @@ func (f *sendReceiveFolder) handleFile(ctx context.Context, file protocol.FileIn
 		}
 	}
 
-	// Count blocks already present in the current file, using the same
-	// prefix comparison as blockDiff. Only the count is needed here, so
-	// avoid allocating the have/need lists.
-	have := 0
-	for i := range file.Blocks {
-		if i >= len(curFile.Blocks) {
-			break
-		}
-		if bytes.Equal(file.Blocks[i].Hash, curFile.Blocks[i].Hash) {
-			have++
-		}
-	}
-
 	tempName := fs.TempName(file.Name)
 
 	populateOffsets(file.Blocks)
@@ -1310,7 +1297,6 @@ func (f *sendReceiveFolder) handleFile(ctx context.Context, file protocol.FileIn
 	cs := copyBlocksState{
 		sharedPullerState: s,
 		blocks:            blocks,
-		have:              have,
 	}
 
 	copyChan <- cs
@@ -1781,10 +1767,11 @@ func (f *sendReceiveFolder) pullBlock(ctx context.Context, state pullBlockState,
 			// We are reusing a file (contents apparently weren't all-zeroes
 			// previously), or sparse files are disabled, so we need to
 			// actually write the block.
+			// BufferPool.Get returns the requested [:len] zeroed in
+			// all paths (pinned by
+			// TestAudit9BufferPoolLenOnlyZeroed), so no second
+			// clear is needed for the "empty" block.
 			zeroes := protocol.BufferPool.Get(state.block.Size)
-			// The pool hands back buffers with stale contents; clear them
-			// so the "empty" block is actually zeroes.
-			clear(zeroes)
 			err = f.limitedWriteAt(ctx, fd, zeroes, state.block.Offset)
 			protocol.BufferPool.Put(zeroes)
 		}

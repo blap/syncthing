@@ -51,7 +51,6 @@ func Blocks(ctx context.Context, r io.Reader, blocksize int, sizehint int64, cou
 	if sizehint >= 0 {
 		// Allocate contiguous blocks for the BlockInfo structures and their
 		// hashes once and for all, and stick to the specified size.
-		r = io.LimitReader(r, sizehint)
 		numBlocks := sizehint / int64(blocksize)
 		remainder := sizehint % int64(blocksize)
 		if remainder != 0 {
@@ -71,6 +70,7 @@ func Blocks(ctx context.Context, r io.Reader, blocksize int, sizehint int64, cou
 	}()
 
 	var offset int64
+	remaining := sizehint
 	for {
 		select {
 		case <-ctx.Done():
@@ -89,12 +89,24 @@ func Blocks(ctx context.Context, r io.Reader, blocksize int, sizehint int64, cou
 			if want > len(buf) {
 				want = len(buf)
 			}
+			if sizehint >= 0 {
+				// Respect the size hint without a LimitReader, which
+				// costs an allocation per call.
+				if remaining <= 0 {
+					readErr = io.EOF
+					break
+				}
+				if int64(want) > remaining {
+					want = int(remaining)
+				}
+			}
 			m, err := io.ReadFull(r, buf[:want])
 			if m > 0 {
 				if _, werr := hf.Write(buf[:m]); werr != nil {
 					return nil, werr
 				}
 				n += m
+				remaining -= int64(m)
 			}
 			if err != nil {
 				readErr = err

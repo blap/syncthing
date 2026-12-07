@@ -175,10 +175,17 @@ func (f *FileInfo) ToWire(withInternalFields bool) *bep.FileInfo {
 		Permissions:        f.Permissions,
 		ModifiedNs:         f.ModifiedNs,
 		BlockSize:          f.RawBlockSize,
-		Platform:           f.Platform.toWire(),
 		Deleted:            f.Deleted,
 		Invalid:            f.IsInvalid(),
 		NoPermissions:      f.NoPermissions,
+	}
+	// An empty platform serializes as a nil message field instead
+	// of an empty message: the empty PlatformData.toWire() costs
+	// 96 B/1 alloc per file, and the field costs 2 bytes on the
+	// wire. A missing field decodes back to PlatformData{} (see
+	// platformDataFromWire), so the receiver cannot tell.
+	if f.Platform != (PlatformData{}) {
+		w.Platform = f.Platform.toWire()
 	}
 	if withInternalFields {
 		w.LocalFlags = uint32(f.LocalFlags)
@@ -217,7 +224,9 @@ func (f *FileInfo) WireSize() int {
 	size += protoVarintFieldSize(11, uint64(int64(f.ModifiedNs)))
 	size += protoVarintFieldSize(12, uint64(f.ModifiedBy))
 	size += protoVarintFieldSize(13, uint64(int64(f.RawBlockSize)))
-	size += protoMessageFieldSize(14, f.Platform.wireSize())
+	if f.Platform != (PlatformData{}) {
+		size += protoMessageFieldSize(14, f.Platform.wireSize())
+	}
 	for i := range f.Blocks {
 		size += protoMessageFieldSize(16, f.Blocks[i].wireSize())
 	}

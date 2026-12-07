@@ -284,7 +284,7 @@ func newRawConnection(deviceID DeviceID, reader io.Reader, writer io.Writer, clo
 	return &rawConnection{
 		ConnectionInfo:              connInfo,
 		deviceID:                    deviceID,
-		idString:                    deviceID.String(),
+		idString:                    idString,
 		model:                       receiver,
 		started:                     make(chan struct{}),
 		cr:                          cr,

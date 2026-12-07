@@ -14,11 +14,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/bits"
 	"runtime"
 	"slices"
 	"sync"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/syncthing/syncthing/lib/syncutil"
 	"github.com/thejerf/suture/v4"
 )
@@ -248,7 +250,18 @@ type logger struct {
 	events              chan Event
 	funcs               chan func(context.Context)
 	toUnsubscribe       chan *subscription
+	// Pre-resolved Prometheus counters, indexed by [single-bit event type
+	// index][state: created, delivered, dropped]. Resolving them once in
+	// NewLogger avoids a WithLabelValues map lookup per event.
+	metricCounters [numEventTypes][numEventMetricStates]prometheus.Counter
 }
+
+// Number of single-bit event types (Starting .. UpgradeRestartScheduled)
+// and of event metric states (created, delivered, dropped).
+const (
+	numEventTypes        = 33
+	numEventMetricStates = 3
+)
 
 type Event struct {
 	// Per-subscription sequential event ID. Named "id" for backwards compatibility with the REST API
@@ -287,6 +300,15 @@ func NewLogger() Logger {
 		funcs:         make(chan func(context.Context)),
 		toUnsubscribe: make(chan *subscription),
 	}
+	// Pre-resolve one counter child per (single-bit event type, state).
+	// Every single-bit type has a String() name, so the index below
+	// (bits.TrailingZeros64 of the type) always lands on its own child.
+	for i := range l.metricCounters {
+		name := (EventType(1) << i).String()
+		l.metricCounters[i][0] = metricEvents.WithLabelValues(name, metricEventStateCreated)
+		l.metricCounters[i][1] = metricEvents.WithLabelValues(name, metricEventStateDelivered)
+		l.metricCounters[i][2] = metricEvents.WithLabelValues(name, metricEventStateDropped)
+	}
 	// Make sure the timer is in the stopped state and hasn't fired anything
 	// into the channel.
 	if !l.timeout.Stop() {
@@ -302,7 +324,17 @@ loop:
 		case e := <-l.events:
 			// Incoming events get sent
 			l.sendEvent(e)
-			metricEvents.WithLabelValues(e.Type.String(), metricEventStateCreated).Inc()
+			// Pre-resolved counter for single-bit types; types that are
+			// 0, combined or unknown keep the WithLabelValues fallback.
+			if e.Type != 0 && e.Type&(e.Type-1) == 0 {
+				if i := bits.TrailingZeros64(uint64(e.Type)); i < numEventTypes {
+					l.metricCounters[i][0].Inc()
+				} else {
+					metricEvents.WithLabelValues(e.Type.String(), metricEventStateCreated).Inc()
+				}
+			} else {
+				metricEvents.WithLabelValues(e.Type.String(), metricEventStateCreated).Inc()
+			}
 
 		case fn := <-l.funcs:
 			// Subscriptions are handled here.
@@ -336,6 +368,16 @@ func (l *logger) Log(t EventType, data any) {
 }
 
 func (l *logger) sendEvent(e Event) {
+	// Index of the pre-resolved Prometheus counters for this event type,
+	// or -1 when the type is 0, combined or unknown: those keep the
+	// WithLabelValues fallback below.
+	counterIdx := -1
+	if e.Type != 0 && e.Type&(e.Type-1) == 0 {
+		if i := bits.TrailingZeros64(uint64(e.Type)); i < numEventTypes {
+			counterIdx = i
+		}
+	}
+
 	l.nextGlobalID++
 	if dl.ShouldDebug("events") {
 		dl.Debugln("log", l.nextGlobalID, e.Type, e.Data)
@@ -353,11 +395,19 @@ func (l *logger) sendEvent(e Event) {
 
 			select {
 			case s.events <- e:
-				metricEvents.WithLabelValues(e.Type.String(), metricEventStateDelivered).Inc()
+				if counterIdx >= 0 {
+					l.metricCounters[counterIdx][1].Inc()
+				} else {
+					metricEvents.WithLabelValues(e.Type.String(), metricEventStateDelivered).Inc()
+				}
 			case <-l.timeout.C:
 				// if s.events is not ready, drop the event
 				timedOut = true
-				metricEvents.WithLabelValues(e.Type.String(), metricEventStateDropped).Inc()
+				if counterIdx >= 0 {
+					l.metricCounters[counterIdx][2].Inc()
+				} else {
+					metricEvents.WithLabelValues(e.Type.String(), metricEventStateDropped).Inc()
+				}
 			}
 
 			// If stop returns false it already sent something to the

@@ -230,7 +230,7 @@ func attemptBasicAuth(r *http.Request, guiCfg config.GUIConfiguration, ldapCfg c
 
 func (m *basicAuthAndSessionMiddleware) tryTokenLogin(w http.ResponseWriter, r *http.Request) bool {
 	query := r.URL.Query()
-	if m.loginTokens.Consume(r.URL.Query().Get("token")) {
+	if m.loginTokens.Consume(query.Get("token")) {
 		if !m.tokenCookieManager.hasValidSession(r) {
 			m.tokenCookieManager.createSession("", false, w, r)
 		}

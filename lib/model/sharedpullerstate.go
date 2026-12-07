@@ -63,10 +63,15 @@ type sharedPullerState struct {
 }
 
 func newSharedPullerState(file protocol.FileInfo, fs fs.Filesystem, folderID, tempName string, blocks []protocol.BlockInfo, reused []int, ignorePerms, hasCurFile bool, curFile protocol.FileInfo, sparse bool, fsync bool) *sharedPullerState {
-	// Map the existing blocks by hash to block index in the current file
-	blocksMap := make(map[string]int, len(curFile.Blocks))
-	for idx, block := range curFile.Blocks {
-		blocksMap[string(block.Hash)] = idx
+	// Map the existing blocks by hash to block index in the current file.
+	// Left nil when curFile is empty: reads on a nil map are safe, and
+	// the map is only read in copyBlock.
+	var blocksMap map[string]int
+	if len(curFile.Blocks) > 0 {
+		blocksMap = make(map[string]int, len(curFile.Blocks))
+		for idx, block := range curFile.Blocks {
+			blocksMap[string(block.Hash)] = idx
+		}
 	}
 
 	return &sharedPullerState{

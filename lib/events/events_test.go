@@ -13,12 +13,98 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
 )
 
 const timeout = time.Second
 
 func init() {
 	runningTests = true
+}
+
+func eventCounterValue(t *testing.T, event, state string) float64 {
+	t.Helper()
+	mfs, err := prometheus.DefaultGatherer.Gather()
+	if err != nil {
+		t.Fatal("Failed to gather metrics:", err)
+	}
+	for _, mf := range mfs {
+		if mf.GetName() != "syncthing_events_total" {
+			continue
+		}
+		for _, m := range mf.GetMetric() {
+			var gotEvent, gotState string
+			for _, lp := range m.GetLabel() {
+				switch lp.GetName() {
+				case "event":
+					gotEvent = lp.GetValue()
+				case "state":
+					gotState = lp.GetValue()
+				}
+			}
+			if gotEvent == event && gotState == state {
+				return m.GetCounter().GetValue()
+			}
+		}
+	}
+	return 0
+}
+
+func TestEventMetricCounters(t *testing.T) {
+	l, cancel := setupLogger()
+	defer cancel()
+
+	s := l.Subscribe(AllEvents)
+	defer s.Unsubscribe()
+
+	// A single-bit type goes through the pre-resolved counters.
+	beforeCreated := eventCounterValue(t, DeviceConnected.String(), metricEventStateCreated)
+	beforeDelivered := eventCounterValue(t, DeviceConnected.String(), metricEventStateDelivered)
+	l.Log(DeviceConnected, "foo")
+	if _, err := s.Poll(timeout); err != nil {
+		t.Fatal("Unexpected error:", err)
+	}
+	if got := eventCounterValue(t, DeviceConnected.String(), metricEventStateCreated) - beforeCreated; got != 1 {
+		t.Errorf("created counter delta = %v, expected 1", got)
+	}
+	if got := eventCounterValue(t, DeviceConnected.String(), metricEventStateDelivered) - beforeDelivered; got != 1 {
+		t.Errorf("delivered counter delta = %v, expected 1", got)
+	}
+
+	// Types that are 0 or combined fall back to WithLabelValues and are
+	// counted under "Unknown" instead of a cached counter.
+	beforeUnknownCreated := eventCounterValue(t, "Unknown", metricEventStateCreated)
+	beforeUnknownDelivered := eventCounterValue(t, "Unknown", metricEventStateDelivered)
+	l.Log(0, nil)
+	l.Log(DeviceConnected|DeviceDisconnected, nil)
+	// Only the combined event is delivered (mask & 0 never matches, so
+	// the type-0 event reaches no subscriber); both count as created.
+	if _, err := s.Poll(timeout); err != nil {
+		t.Fatal("Unexpected error:", err)
+	}
+	if got := eventCounterValue(t, "Unknown", metricEventStateCreated) - beforeUnknownCreated; got != 2 {
+		t.Errorf("unknown created counter delta = %v, expected 2", got)
+	}
+	if got := eventCounterValue(t, "Unknown", metricEventStateDelivered) - beforeUnknownDelivered; got != 1 {
+		t.Errorf("unknown delivered counter delta = %v, expected 1", got)
+	}
+
+	// A dropped event (subscription channel full) counts as dropped.
+	// The 64 events below fill the subscription channel; the 65th times out.
+	for range BufferSize {
+		l.Log(DeviceConnected, "fill")
+	}
+	beforeDropped := eventCounterValue(t, DeviceConnected.String(), metricEventStateDropped)
+	l.Log(DeviceConnected, "drop me")
+	// Wait for the drop to be recorded (sendEvent times out after 15 ms).
+	t0 := time.Now()
+	for eventCounterValue(t, DeviceConnected.String(), metricEventStateDropped) == beforeDropped && time.Since(t0) < time.Second {
+		time.Sleep(time.Millisecond)
+	}
+	if got := eventCounterValue(t, DeviceConnected.String(), metricEventStateDropped) - beforeDropped; got != 1 {
+		t.Errorf("dropped counter delta = %v, expected 1", got)
+	}
 }
 
 func TestNewLogger(t *testing.T) {

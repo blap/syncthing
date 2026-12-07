@@ -289,7 +289,14 @@ func (t *ProgressEmitter) BytesCompleted(folder string) (bytes int64) {
 	defer t.mut.Unlock()
 
 	for _, s := range t.registry[folder] {
-		bytes += s.Progress().BytesDone
+		// Inline of s.Progress().BytesDone: Progress() allocates
+		// the PullerProgress, but only BytesDone is needed here.
+		// Same formula as Progress(), under the same lock.
+		s.mut.RLock()
+		total := s.reused + s.copyTotal + s.pullTotal
+		done := total - s.copyNeeded - s.pullNeeded
+		bytes += blocksToSize(done, len(s.file.Blocks), s.file.BlockSize(), s.file.Size)
+		s.mut.RUnlock()
 	}
 	if l.ShouldDebug("model") {
 		l.Debugf("progress emitter: bytes completed for %s: %d", folder, bytes)

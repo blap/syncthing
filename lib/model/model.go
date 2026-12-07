@@ -175,6 +175,7 @@ type model struct {
 	closed                         map[string]chan struct{} // connection ID -> closed channel
 	helloMessages                  map[protocol.DeviceID]protocol.Hello
 	deviceDownloads                map[protocol.DeviceID]*deviceDownloadState
+	deviceIDStrings                map[protocol.DeviceID]string                       // deviceID -> cached DeviceID.String(), for event payloads
 	remoteFolderStates             map[protocol.DeviceID]map[string]remoteFolderState // deviceID -> folders
 	indexHandlers                  *serviceMap[protocol.DeviceID, *indexHandlerRegistry]
 
@@ -252,6 +253,7 @@ func NewModel(cfg config.Wrapper, id protocol.DeviceID, sdb db.DB, protectedFile
 		closed:                         make(map[string]chan struct{}),
 		helloMessages:                  make(map[protocol.DeviceID]protocol.Hello),
 		deviceDownloads:                make(map[protocol.DeviceID]*deviceDownloadState),
+		deviceIDStrings:                make(map[protocol.DeviceID]string),
 		remoteFolderStates:             make(map[protocol.DeviceID]map[string]remoteFolderState),
 		indexHandlers:                  newServiceMap[protocol.DeviceID, *indexHandlerRegistry](evLogger),
 	}
@@ -2480,8 +2482,22 @@ func (m *model) DownloadProgress(conn protocol.Connection, p *protocol.DownloadP
 	downloads.Update(p.Folder, p.Updates)
 	state := downloads.GetBlockCounts(p.Folder)
 
+	// Cache DeviceID.String(): DownloadProgress runs once per
+	// received message, and String() costs 320 B/5 allocs. All
+	// accesses are under m.mut; concurrent first stores of the
+	// same value are benign.
+	m.mut.RLock()
+	deviceStr, ok := m.deviceIDStrings[deviceID]
+	m.mut.RUnlock()
+	if !ok {
+		deviceStr = deviceID.String()
+		m.mut.Lock()
+		m.deviceIDStrings[deviceID] = deviceStr
+		m.mut.Unlock()
+	}
+
 	m.evLogger.Log(events.RemoteDownloadProgress, map[string]any{
-		"device": deviceID.String(),
+		"device": deviceStr,
 		"folder": p.Folder,
 		"state":  state,
 	})

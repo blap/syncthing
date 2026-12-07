@@ -109,6 +109,7 @@ type service struct {
 
 	id                   protocol.DeviceID
 	idStr                string                       // cached id.String(); the device ID never changes at runtime
+	idShortStr           string                       // cached id.Short().String()
 	deviceIDStrs         map[protocol.DeviceID]string // cached DeviceID.String() for discovery; guarded by deviceIDStrsMut
 	deviceIDStrsMut      sync.Mutex
 	cfg                  config.Wrapper
@@ -130,6 +131,7 @@ type service struct {
 	startedOnce          chan struct{} // the service has started successfully at least once
 	startupErr           error
 	listenerAddr         net.Addr
+	listenerAddrStr      string // cached listenerAddr.String(), set in Serve
 	exitChan             chan *svcutil.FatalErr
 	miscDB               *db.Typed
 	shutdownTimeout      time.Duration
@@ -148,11 +150,12 @@ type Service interface {
 
 func New(id protocol.DeviceID, cfg config.Wrapper, assetDir, tlsDefaultCommonName string, m model.Model, defaultSub, diskSub events.BufferedSubscription, evLogger events.Logger, discoverer discover.Manager, connectionsService connections.Service, urService *ur.Service, fss model.FolderSummaryService, errors, systemLog slogutil.Recorder, noUpgrade bool, miscDB *db.Typed) Service {
 	return &service{
-		id:      id,
-		idStr:   id.String(),
-		cfg:     cfg,
-		statics: newStaticsServer(cfg.GUI().Theme, assetDir),
-		model:   m,
+		id:         id,
+		idStr:      id.String(),
+		idShortStr: id.Short().String(),
+		cfg:        cfg,
+		statics:    newStaticsServer(cfg.GUI().Theme, assetDir),
+		model:      m,
 		eventSubs: map[events.EventType]events.BufferedSubscription{
 			DefaultEventMask: defaultSub,
 			DiskEventMask:    diskSub,
@@ -289,6 +292,7 @@ func (s *service) Serve(ctx context.Context) error {
 	}
 
 	s.listenerAddr = listener.Addr()
+	s.listenerAddrStr = s.listenerAddr.String()
 	defer listener.Close()
 
 	s.cfg.Subscribe(s)
@@ -776,6 +780,11 @@ func (s *service) getJSMetadata(w http.ResponseWriter, _ *http.Request) {
 		// Service built without New (tests): fall back to computing it.
 		idStr = s.id.String()
 	}
+	idShortStr := s.idShortStr
+	if idShortStr == "" {
+		// Service built without New (tests): fall back to computing it.
+		idShortStr = s.id.Short().String()
+	}
 	meta, _ := json.Marshal(struct {
 		Authenticated bool   `json:"authenticated"`
 		DeviceID      string `json:"deviceID"`
@@ -783,7 +792,7 @@ func (s *service) getJSMetadata(w http.ResponseWriter, _ *http.Request) {
 	}{
 		Authenticated: true,
 		DeviceID:      idStr,
-		DeviceIDShort: s.id.Short().String(),
+		DeviceIDShort: idShortStr,
 	})
 	w.Header().Set("Content-Type", "application/javascript")
 	fmt.Fprintf(w, "var metadata = %s;\n", meta)
@@ -1173,7 +1182,9 @@ func (s *service) postSystemReset(w http.ResponseWriter, r *http.Request) {
 	folder := qs.Get("folder")
 
 	if len(folder) > 0 {
-		if _, ok := s.cfg.Folders()[folder]; !ok {
+		// Folder() looks a single folder up instead of Folders()
+		// deep-copying the whole map.
+		if _, ok := s.cfg.Folder(folder); !ok {
 			http.Error(w, "Invalid folder ID", http.StatusInternalServerError)
 			return
 		}
@@ -1229,6 +1240,11 @@ func (s *service) getSystemStatus(w http.ResponseWriter, _ *http.Request) {
 		myID = s.id.String()
 	}
 	opts := s.cfg.Options()
+	guiAddr := s.listenerAddrStr
+	if guiAddr == "" {
+		// Service built without Serve (tests): fall back to computing it.
+		guiAddr = s.listenerAddr.String()
+	}
 	// Anonymous struct instead of a map: the encoder emits struct
 	// fields in declaration order, so the fields are declared in the
 	// alphabetical order of the keys to keep the output byte-identical
@@ -1261,7 +1277,7 @@ func (s *service) getSystemStatus(w http.ResponseWriter, _ *http.Request) {
 		CPUPercent:              0, // deprecated from API
 		Goroutines:              runtime.NumGoroutine(),
 		GUIAddressOverridden:    s.cfg.GUI().IsOverridden(),
-		GUIAddressUsed:          s.listenerAddr.String(),
+		GUIAddressUsed:          guiAddr,
 		LastDialStatus:          s.connectionsService.ConnectionStatus(),
 		MyID:                    myID,
 		PathSeparator:           string(filepath.Separator),
@@ -1332,8 +1348,17 @@ func (s *service) getSystemLogTxt(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 
+	// AppendFormat into a reused buffer: same bytes as Format +
+	// Fprintf, without the per-line string and formatting allocs.
+	// The buffer must be reused across lines: a make per line costs
+	// more than the Fprintf it replaces.
+	var buf [128]byte
 	for _, line := range s.systemLog.Since(since) {
-		fmt.Fprintf(w, "%s: %s\n", line.When.Format(time.RFC3339), line.Message)
+		out := line.When.AppendFormat(buf[:0], time.RFC3339)
+		out = append(out, ": "...)
+		out = append(out, line.Message...)
+		out = append(out, '\n')
+		w.Write(out)
 	}
 }
 
@@ -1355,8 +1380,13 @@ func (s *service) getSupportBundle(w http.ResponseWriter, r *http.Request) {
 
 	// Log as a text
 	var buflog bytes.Buffer
+	var lineBuf [128]byte
 	for _, line := range s.systemLog.Since(time.Time{}) {
-		fmt.Fprintf(&buflog, "%s: %s\n", line.When.Format(time.RFC3339), line.Message)
+		out := line.When.AppendFormat(lineBuf[:0], time.RFC3339)
+		out = append(out, ": "...)
+		out = append(out, line.Message...)
+		out = append(out, '\n')
+		buflog.Write(out)
 	}
 	files = append(files, fileEntry{name: "log-inmemory.txt", data: buflog.Bytes()})
 
@@ -1596,7 +1626,11 @@ func (s *service) postDBIgnores(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *service) getIndexEvents(w http.ResponseWriter, r *http.Request) {
-	mask := s.getEventMask(r.URL.Query().Get("events"))
+	// FormValue shares the single ParseForm of the query between
+	// this handler and getEvents below (URL.Query() re-parses on
+	// every call). GET-only route, so ParseForm touches just the
+	// query, never the body.
+	mask := s.getEventMask(r.FormValue("events"))
 	sub := s.getEventSub(mask)
 	s.getEvents(w, r, sub)
 }
@@ -1607,10 +1641,11 @@ func (s *service) getDiskEvents(w http.ResponseWriter, r *http.Request) {
 }
 
 func (*service) getEvents(w http.ResponseWriter, r *http.Request, eventSub events.BufferedSubscription) {
-	qs := r.URL.Query()
-	sinceStr := qs.Get("since")
-	limitStr := qs.Get("limit")
-	timeoutStr := qs.Get("timeout")
+	// FormValue reuses the ParseForm already done by getIndexEvents
+	// (a second ParseForm is a no-op once r.Form is set).
+	sinceStr := r.FormValue("since")
+	limitStr := r.FormValue("limit")
+	timeoutStr := r.FormValue("timeout")
 	since, _ := strconv.Atoi(sinceStr)
 	limit, _ := strconv.Atoi(limitStr)
 
@@ -2032,6 +2067,34 @@ func checkPrefixMatch(s, prefix string) int {
 		return matchExact
 	}
 
+	// ASCII fast path: byte-wise case-insensitive compare, no allocs.
+	// Only valid while every byte examined is ASCII; any non-ASCII
+	// byte falls through to the ToLower comparison below. The length
+	// guard matters: with len(prefix) > len(s) the ToLower path can
+	// still match (e.g. s="İ", prefix="i̇"), so never shortcut it.
+	if len(prefix) <= len(s) {
+		ascii := true
+		for i := 0; i < len(prefix); i++ {
+			sb, pb := s[i], prefix[i]
+			if sb >= 0x80 || pb >= 0x80 {
+				ascii = false
+				break
+			}
+			if sb >= 'A' && sb <= 'Z' {
+				sb += 'a' - 'A'
+			}
+			if pb >= 'A' && pb <= 'Z' {
+				pb += 'a' - 'A'
+			}
+			if sb != pb {
+				return noMatch
+			}
+		}
+		if ascii {
+			return matchCaseIns
+		}
+	}
+
 	if strings.HasPrefix(strings.ToLower(s), strings.ToLower(prefix)) {
 		return matchCaseIns
 	}
@@ -2052,8 +2115,8 @@ func browseFiles(ffs fs.Filesystem, search string) []string {
 	subdirectories, _ := ffs.DirNames(".")
 	pathSeparator := string(fs.PathSeparator)
 
-	exactMatches := make([]string, 0, len(subdirectories))
-	caseInsMatches := make([]string, 0, len(subdirectories))
+	exactMatches := make([]string, 0)
+	caseInsMatches := make([]string, 0)
 
 	for _, subdirectory := range subdirectories {
 		info, err := ffs.Stat(subdirectory)

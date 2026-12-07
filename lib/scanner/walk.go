@@ -206,7 +206,9 @@ func (w *walker) walk(ctx context.Context) chan ScanResult {
 			emitProgressEvent := func() {
 				current := progress.Total()
 				rate := progress.Rate()
-				l.Debugf("%v: Walk %s %s current progress %d/%d at %.01f MiB/s (%d%%)", w, w.Folder, w.Subs, current, total, rate/1024/1024, current*100/total)
+				if l.ShouldDebug("scanner") {
+					l.Debugf("%v: Walk %s %s current progress %d/%d at %.01f MiB/s (%d%%)", w, w.Folder, w.Subs, current, total, rate/1024/1024, current*100/total)
+				}
 				w.EventLogger.Log(events.FolderScanProgress, map[string]any{
 					"folder":  w.Folder,
 					"current": current,

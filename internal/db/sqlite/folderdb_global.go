@@ -22,17 +22,30 @@ import (
 func (s *folderDB) GetGlobalFile(file string) (protocol.FileInfo, bool, error) {
 	file = osutil.NormalizedFilename(file)
 
-	var ind indirectFI
-	err := s.stmt(`
+	// Scan the row manually instead of Get/StructScan: the reflection
+	// costs a few bytes per call here. Keep the SELECT and the Scan in
+	// sync.
+	rows, err := s.stmt(`
 		SELECT fi.fiprotobuf, bl.blprotobuf FROM fileinfos fi
 		INNER JOIN files f on fi.sequence = f.sequence
 		LEFT JOIN blocklists bl ON bl.blocklist_hash = f.blocklist_hash
 		WHERE f.name_idx = (SELECT idx FROM file_names WHERE name = ?) AND f.local_flags & {{.FlagLocalGlobal}} != 0
-	`).Get(&ind, file)
-	if errors.Is(err, sql.ErrNoRows) {
+	`).Queryx(file)
+	if err != nil {
+		return protocol.FileInfo{}, false, wrap(err)
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		if err := rows.Err(); err != nil {
+			return protocol.FileInfo{}, false, wrap(err)
+		}
 		return protocol.FileInfo{}, false, nil
 	}
-	if err != nil {
+	var ind indirectFI
+	if err := rows.Scan(&ind.FiProtobuf, &ind.BlProtobuf); err != nil {
+		return protocol.FileInfo{}, false, wrap(err)
+	}
+	if err := rows.Err(); err != nil {
 		return protocol.FileInfo{}, false, wrap(err)
 	}
 	fi, err := ind.FileInfo()
@@ -45,15 +58,28 @@ func (s *folderDB) GetGlobalFile(file string) (protocol.FileInfo, bool, error) {
 func (s *folderDB) GetGlobalAvailability(file string) ([]protocol.DeviceID, error) {
 	file = osutil.NormalizedFilename(file)
 
-	var devStrs []string
-	err := s.stmt(`
+	// Scan the rows manually instead of Select: the reflection costs a
+	// few bytes per call here. Keep the SELECT and the Scan in sync.
+	rows, err := s.stmt(`
 		SELECT d.device_id FROM files f
 		INNER JOIN devices d ON d.idx = f.device_idx
 		INNER JOIN files g ON g.version_idx = f.version_idx AND g.name_idx = f.name_idx
 		WHERE f.name_idx = (SELECT idx FROM file_names WHERE name = ?) AND g.local_flags & {{.FlagLocalGlobal}} != 0 AND f.device_idx != {{.LocalDeviceIdx}} AND f.local_flags & {{.LocalInvalidFlags}} = 0
 		ORDER BY d.device_id
-	`).Select(&devStrs, file)
+	`).Queryx(file)
 	if err != nil {
+		return nil, wrap(err)
+	}
+	defer rows.Close()
+	var devStrs []string
+	for rows.Next() {
+		var devStr string
+		if err := rows.Scan(&devStr); err != nil {
+			return nil, wrap(err)
+		}
+		devStrs = append(devStrs, devStr)
+	}
+	if err := rows.Err(); err != nil {
 		return nil, wrap(err)
 	}
 
@@ -70,13 +96,39 @@ func (s *folderDB) GetGlobalAvailability(file string) ([]protocol.DeviceID, erro
 }
 
 func (s *folderDB) AllGlobalFiles() (iter.Seq[db.FileMetadata], func() error) {
-	it, errFn := iterStructs[db.FileMetadata](s.stmt(`
+	// Scan the rows manually instead of iterStructs/StructScan: the
+	// Scan arguments are in exactly the SELECT column order below
+	// (sequence, name, type, modnanos, size, deleted, localflags) —
+	// keep the SELECT and the Scan in sync. The iterator closes the
+	// rows when it exits, as iterStructs did.
+	rows, err := s.stmt(`
 		SELECT f.sequence, n.name, f.type, f.modified as modnanos, f.size, f.deleted, f.local_flags as localflags FROM files f
 		INNER JOIN file_names n ON f.name_idx = n.idx
 		WHERE f.local_flags & {{.FlagLocalGlobal}} != 0
 		ORDER BY n.name
-	`).Queryx())
-	return itererr.Map(it, errFn, func(m db.FileMetadata) (db.FileMetadata, error) {
+	`).Queryx()
+	if err != nil {
+		return func(_ func(db.FileMetadata) bool) {}, func() error { return err }
+	}
+
+	var retErr error
+	it := func(yield func(db.FileMetadata) bool) {
+		defer rows.Close()
+		for rows.Next() {
+			var m db.FileMetadata
+			if err := rows.Scan(&m.Sequence, &m.Name, &m.Type, &m.ModNanos, &m.Size, &m.Deleted, &m.LocalFlags); err != nil {
+				retErr = err
+				break
+			}
+			if !yield(m) {
+				return
+			}
+		}
+		if err := rows.Err(); err != nil && retErr == nil {
+			retErr = err
+		}
+	}
+	return itererr.Map(it, func() error { return retErr }, func(m db.FileMetadata) (db.FileMetadata, error) {
 		m.Name = osutil.NativeFilename(m.Name)
 		return m, nil
 	})
@@ -90,13 +142,39 @@ func (s *folderDB) AllGlobalFilesPrefix(prefix string) (iter.Seq[db.FileMetadata
 	prefix = osutil.NormalizedFilename(prefix)
 	end := prefixEnd(prefix)
 
-	it, errFn := iterStructs[db.FileMetadata](s.stmt(`
+	// Scan the rows manually instead of iterStructs/StructScan: the
+	// Scan arguments are in exactly the SELECT column order below
+	// (sequence, name, type, modnanos, size, deleted, localflags) —
+	// keep the SELECT and the Scan in sync. The iterator closes the
+	// rows when it exits, as iterStructs did.
+	rows, err := s.stmt(`
 		SELECT f.sequence, n.name, f.type, f.modified as modnanos, f.size, f.deleted, f.local_flags as localflags FROM files f
 		INNER JOIN file_names n ON f.name_idx = n.idx
 		WHERE n.name >= ? AND n.name < ? AND f.local_flags & {{.FlagLocalGlobal}} != 0
 		ORDER BY n.name
-	`).Queryx(prefix, end))
-	return itererr.Map(it, errFn, func(m db.FileMetadata) (db.FileMetadata, error) {
+	`).Queryx(prefix, end)
+	if err != nil {
+		return func(_ func(db.FileMetadata) bool) {}, func() error { return err }
+	}
+
+	var retErr error
+	it := func(yield func(db.FileMetadata) bool) {
+		defer rows.Close()
+		for rows.Next() {
+			var m db.FileMetadata
+			if err := rows.Scan(&m.Sequence, &m.Name, &m.Type, &m.ModNanos, &m.Size, &m.Deleted, &m.LocalFlags); err != nil {
+				retErr = err
+				break
+			}
+			if !yield(m) {
+				return
+			}
+		}
+		if err := rows.Err(); err != nil && retErr == nil {
+			retErr = err
+		}
+	}
+	return itererr.Map(it, func() error { return retErr }, func(m db.FileMetadata) (db.FileMetadata, error) {
 		m.Name = osutil.NativeFilename(m.Name)
 		return m, nil
 	})

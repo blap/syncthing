@@ -181,14 +181,12 @@ func (t *deviceDownloadState) GetBlockCounts(folder string) map[string]int {
 	}
 
 	t.mut.RLock()
-	defer t.mut.RUnlock()
-
-	for name, state := range t.folders {
-		if name == folder {
-			return state.GetBlockCounts()
-		}
+	f, ok := t.folders[folder]
+	t.mut.RUnlock()
+	if !ok {
+		return nil
 	}
-	return nil
+	return f.GetBlockCounts()
 }
 
 func (t *deviceDownloadState) BytesDownloaded(folder string) int64 {
@@ -197,14 +195,12 @@ func (t *deviceDownloadState) BytesDownloaded(folder string) int64 {
 	}
 
 	t.mut.RLock()
-	defer t.mut.RUnlock()
-
-	for name, state := range t.folders {
-		if name == folder {
-			return state.BytesDownloaded()
-		}
+	f, ok := t.folders[folder]
+	t.mut.RUnlock()
+	if !ok {
+		return 0
 	}
-	return 0
+	return f.BytesDownloaded()
 }
 
 func newDeviceDownloadState() *deviceDownloadState {

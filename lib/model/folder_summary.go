@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/thejerf/suture/v4"
 
 	"github.com/syncthing/syncthing/internal/db"
@@ -44,6 +45,12 @@ type folderSummaryService struct {
 	// For keeping track of folders to recalculate for
 	foldersMut sync.Mutex
 	folders    map[string]struct{}
+
+	// Cached metricFolderSummary children per folder, in the order
+	// global/local/need x files/directories/symlinks/deleted/bytes.
+	// Only touched by sendSummary, which runs on the single
+	// calculateSummaries goroutine.
+	summaryGauges map[string][15]prometheus.Gauge
 }
 
 func NewFolderSummaryService(cfg config.Wrapper, m Model, id protocol.DeviceID, evLogger events.Logger) FolderSummaryService {
@@ -369,23 +376,48 @@ func (c *folderSummaryService) sendSummary(ctx context.Context, folder string) {
 		Summary: data,
 	})
 
-	metricFolderSummary.WithLabelValues(folder, metricScopeGlobal, metricTypeFiles).Set(float64(data.GlobalFiles))
-	metricFolderSummary.WithLabelValues(folder, metricScopeGlobal, metricTypeDirectories).Set(float64(data.GlobalDirectories))
-	metricFolderSummary.WithLabelValues(folder, metricScopeGlobal, metricTypeSymlinks).Set(float64(data.GlobalSymlinks))
-	metricFolderSummary.WithLabelValues(folder, metricScopeGlobal, metricTypeDeleted).Set(float64(data.GlobalDeleted))
-	metricFolderSummary.WithLabelValues(folder, metricScopeGlobal, metricTypeBytes).Set(float64(data.GlobalBytes))
+	gauges, ok := c.summaryGauges[folder]
+	if !ok {
+		gauges = [15]prometheus.Gauge{
+			metricFolderSummary.WithLabelValues(folder, metricScopeGlobal, metricTypeFiles),
+			metricFolderSummary.WithLabelValues(folder, metricScopeGlobal, metricTypeDirectories),
+			metricFolderSummary.WithLabelValues(folder, metricScopeGlobal, metricTypeSymlinks),
+			metricFolderSummary.WithLabelValues(folder, metricScopeGlobal, metricTypeDeleted),
+			metricFolderSummary.WithLabelValues(folder, metricScopeGlobal, metricTypeBytes),
+			metricFolderSummary.WithLabelValues(folder, metricScopeLocal, metricTypeFiles),
+			metricFolderSummary.WithLabelValues(folder, metricScopeLocal, metricTypeDirectories),
+			metricFolderSummary.WithLabelValues(folder, metricScopeLocal, metricTypeSymlinks),
+			metricFolderSummary.WithLabelValues(folder, metricScopeLocal, metricTypeDeleted),
+			metricFolderSummary.WithLabelValues(folder, metricScopeLocal, metricTypeBytes),
+			metricFolderSummary.WithLabelValues(folder, metricScopeNeed, metricTypeFiles),
+			metricFolderSummary.WithLabelValues(folder, metricScopeNeed, metricTypeDirectories),
+			metricFolderSummary.WithLabelValues(folder, metricScopeNeed, metricTypeSymlinks),
+			metricFolderSummary.WithLabelValues(folder, metricScopeNeed, metricTypeDeleted),
+			metricFolderSummary.WithLabelValues(folder, metricScopeNeed, metricTypeBytes),
+		}
+		if c.summaryGauges == nil {
+			c.summaryGauges = make(map[string][15]prometheus.Gauge)
+		}
+		c.summaryGauges[folder] = gauges
+	}
 
-	metricFolderSummary.WithLabelValues(folder, metricScopeLocal, metricTypeFiles).Set(float64(data.LocalFiles))
-	metricFolderSummary.WithLabelValues(folder, metricScopeLocal, metricTypeDirectories).Set(float64(data.LocalDirectories))
-	metricFolderSummary.WithLabelValues(folder, metricScopeLocal, metricTypeSymlinks).Set(float64(data.LocalSymlinks))
-	metricFolderSummary.WithLabelValues(folder, metricScopeLocal, metricTypeDeleted).Set(float64(data.LocalDeleted))
-	metricFolderSummary.WithLabelValues(folder, metricScopeLocal, metricTypeBytes).Set(float64(data.LocalBytes))
+	gauges[0].Set(float64(data.GlobalFiles))
+	gauges[1].Set(float64(data.GlobalDirectories))
+	gauges[2].Set(float64(data.GlobalSymlinks))
+	gauges[3].Set(float64(data.GlobalDeleted))
+	gauges[4].Set(float64(data.GlobalBytes))
 
-	metricFolderSummary.WithLabelValues(folder, metricScopeNeed, metricTypeFiles).Set(float64(data.NeedFiles))
-	metricFolderSummary.WithLabelValues(folder, metricScopeNeed, metricTypeDirectories).Set(float64(data.NeedDirectories))
-	metricFolderSummary.WithLabelValues(folder, metricScopeNeed, metricTypeSymlinks).Set(float64(data.NeedSymlinks))
-	metricFolderSummary.WithLabelValues(folder, metricScopeNeed, metricTypeDeleted).Set(float64(data.NeedDeletes))
-	metricFolderSummary.WithLabelValues(folder, metricScopeNeed, metricTypeBytes).Set(float64(data.NeedBytes))
+	gauges[5].Set(float64(data.LocalFiles))
+	gauges[6].Set(float64(data.LocalDirectories))
+	gauges[7].Set(float64(data.LocalSymlinks))
+	gauges[8].Set(float64(data.LocalDeleted))
+	gauges[9].Set(float64(data.LocalBytes))
+
+	gauges[10].Set(float64(data.NeedFiles))
+	gauges[11].Set(float64(data.NeedDirectories))
+	gauges[12].Set(float64(data.NeedSymlinks))
+	gauges[13].Set(float64(data.NeedDeletes))
+	gauges[14].Set(float64(data.NeedBytes))
 
 	fcfg, _ := c.cfg.Folder(folder)
 	for _, devCfg := range fcfg.Devices {

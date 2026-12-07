@@ -47,9 +47,19 @@ func (s *folderDB) Update(device protocol.DeviceID, fs []protocol.FileInfo, opti
 	s.updateLock.Lock()
 	defer s.updateLock.Unlock()
 
-	deviceIdx, err := s.deviceIdxLocked(device)
-	if err != nil {
-		return wrap(err)
+	// For the local device the idx is already cached in folderDB
+	// (localDeviceIdx, the same one GetDeviceFile/GetIndexID already
+	// use): deviceIdxLocked would do an upsert per call even with the
+	// row already there. Remote devices still go through the lookup.
+	var deviceIdx int64
+	var err error
+	if device == protocol.LocalDeviceID {
+		deviceIdx = s.localDeviceIdx
+	} else {
+		deviceIdx, err = s.deviceIdxLocked(device)
+		if err != nil {
+			return wrap(err)
+		}
 	}
 
 	tx, err := s.sql.BeginTxx(context.Background(), nil)

@@ -81,6 +81,21 @@ func (p *standardBlockPullReorderer) Reorder(blocks []protocol.BlockInfo) []prot
 		return blocks
 	}
 
+	// Fast path: when chunking below would yield the identity
+	// permutation, return the input unchanged without allocating
+	// chunks, indexes or order. With nchunks <= 1 the single chunk
+	// is first and order == [0]; with nchunks == 2 and myIndex == 0,
+	// indexes == [1] (a shuffle no-op) and order == [0, 1].
+	// chunkSize/nchunks mirror chunk() arithmetically.
+	nchunks := 1
+	if p.count > 0 {
+		chunkSize := (len(blocks) + p.count - 1) / p.count
+		nchunks = (len(blocks) + chunkSize - 1) / chunkSize
+	}
+	if nchunks <= 1 || (p.myIndex == 0 && nchunks == 2) {
+		return blocks
+	}
+
 	chunks := chunk(blocks, p.count)
 
 	// The rest of the chunks we fetch in a random order in whole chunks.

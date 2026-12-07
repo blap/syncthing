@@ -25,9 +25,12 @@ const copyRangeBufferSize = 1 << 20
 // copying does not allocate a fresh multi-megabyte buffer on every call.
 // The buffers are only used with ReadAt/WriteAt, which do not move the
 // file offsets, so a buffer can safely be reused across calls.
+// The buffers are boxed in a pointer: a bare []byte stored in a sync.Pool
+// costs an allocation per Get/Put cycle to box the slice header.
 var copyRangeBuffers = sync.Pool{
 	New: func() any {
-		return make([]byte, copyRangeBufferSize)
+		buf := make([]byte, copyRangeBufferSize)
+		return &buf
 	},
 }
 
@@ -46,12 +49,12 @@ func copyRangeStandard(src, dst File, srcOffset, dstOffset, size int64) error {
 	// with concurrent ReadAt users of the same file. So this stays a
 	// position independent ReadAt/WriteAt loop; its cost used to be a
 	// fresh 4 MiB allocation per call, which the pooled buffer removes.
-	buf := copyRangeBuffers.Get().([]byte)
+	buf := copyRangeBuffers.Get().(*[]byte) //nolint:forcetypeassert
 	defer copyRangeBuffers.Put(buf)
 
 	// ReadAt and WriteAt do not modify the position of the file.
 	for size > 0 {
-		chunk := buf
+		chunk := *buf
 		if size < int64(len(chunk)) {
 			chunk = chunk[:size]
 		}

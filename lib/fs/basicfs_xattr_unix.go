@@ -63,17 +63,23 @@ func (f *BasicFilesystem) GetXattr(path string, xattrFilter XattrFilter) ([]prot
 	return res, nil
 }
 
+// The buffers are boxed in a pointer: a bare []byte stored in a sync.Pool
+// costs an allocation per Get/Put cycle to box the slice header.
 var xattrBufPool = sync.Pool{
-	New: func() any { return make([]byte, 1024) },
+	New: func() any {
+		buf := make([]byte, 1024)
+		return &buf
+	},
 }
 
 func getXattr(path, name string) ([]byte, error) {
-	buf := xattrBufPool.Get().([]byte) //nolint:forcetypeassert
+	box := xattrBufPool.Get().(*[]byte) //nolint:forcetypeassert
+	buf := *box
 	defer func() {
 		// Put the buffer back in the pool, or not if we're not supposed to
 		// (we returned it to the caller).
-		if buf != nil {
-			xattrBufPool.Put(buf)
+		if box != nil {
+			xattrBufPool.Put(box)
 		}
 	}()
 
@@ -86,7 +92,8 @@ func getXattr(path, name string) ([]byte, error) {
 			return nil, fmt.Errorf("Lgetxattr %s %q: %w", path, name, err)
 		}
 		if size > len(buf) {
-			xattrBufPool.Put(buf)
+			xattrBufPool.Put(box)
+			box = nil
 			buf = make([]byte, size)
 		}
 		size, err = unix.Lgetxattr(path, name, buf)
@@ -99,7 +106,7 @@ func getXattr(path, name string) ([]byte, error) {
 		// The buffer is adequately sized (at least three quarters of it is
 		// used), return it as-is.
 		val := buf[:size]
-		buf = nil // Don't put it back in the pool.
+		box = nil // Don't put it back in the pool.
 		return val, nil
 	}
 

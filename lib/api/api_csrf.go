@@ -8,6 +8,7 @@ package api
 
 import (
 	"net/http"
+	"net/textproto"
 	"strings"
 	"time"
 
@@ -25,6 +26,7 @@ type csrfManager struct {
 	apiKeyValidator apiKeyValidator
 	next            http.Handler
 	tokens          *tokenManager
+	csrfHeader      string // canonical form of "X-CSRF-Token-<unique>", computed once
 }
 
 type apiKeyValidator interface {
@@ -41,6 +43,11 @@ func newCsrfManager(unique string, prefix string, apiKeyValidator apiKeyValidato
 		apiKeyValidator: apiKeyValidator,
 		next:            next,
 		tokens:          newTokenManager("csrfTokens", miscDB, maxCSRFTokenLifetime, maxActiveCSRFTokens),
+		// The net/http server stores header keys already canonicalized
+		// (textproto for HTTP/1.1, canonicalHeader for HTTP/2), so
+		// looking the canonical key up directly is equivalent to Get
+		// and skips its per-call canonicalization allocation.
+		csrfHeader: textproto.CanonicalMIMEHeaderKey("X-CSRF-Token-" + unique),
 	}
 	return m
 }
@@ -86,7 +93,10 @@ func (m *csrfManager) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Verify the CSRF token
-	token := r.Header.Get("X-CSRF-Token-" + m.unique)
+	var token string
+	if vals := r.Header[m.csrfHeader]; len(vals) > 0 {
+		token = vals[0]
+	}
 	if !m.tokens.Check(token) {
 		http.Error(w, "CSRF Error", http.StatusForbidden)
 		return
@@ -96,12 +106,18 @@ func (m *csrfManager) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func hasValidAPIKeyHeader(r *http.Request, validator apiKeyValidator) bool {
-	if key := r.Header.Get("X-API-Key"); validator.IsValidAPIKey(key) {
+	// Direct map lookup with the canonical key: the net/http server
+	// stores header keys already canonicalized, for HTTP/1.1 and
+	// HTTP/2 alike, so this is equivalent to Header.Get and skips
+	// its per-call canonicalization allocation ("X-API-Key" is not
+	// canonical; "Authorization" already is).
+	if vals := r.Header["X-Api-Key"]; len(vals) > 0 && validator.IsValidAPIKey(vals[0]) {
 		return true
 	}
-	if auth := r.Header.Get("Authorization"); strings.HasPrefix(strings.ToLower(auth), "bearer ") {
-		bearerToken := auth[len("bearer "):]
-		return validator.IsValidAPIKey(bearerToken)
+	if vals := r.Header["Authorization"]; len(vals) > 0 {
+		if auth := vals[0]; len(auth) >= 7 && strings.EqualFold(auth[:7], "bearer ") {
+			return validator.IsValidAPIKey(auth[len("bearer "):])
+		}
 	}
 	return false
 }

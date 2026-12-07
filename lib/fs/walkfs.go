@@ -23,20 +23,26 @@ type ancestorDirList struct {
 }
 
 func (ancestors *ancestorDirList) Push(info FileInfo) {
-	l.Debugf("ancestorDirList: Push '%s'", info.Name())
+	if l.ShouldDebug("walkfs") {
+		l.Debugf("ancestorDirList: Push '%s'", info.Name())
+	}
 	ancestors.list = append(ancestors.list, info)
 }
 
 func (ancestors *ancestorDirList) Pop() FileInfo {
 	aLen := len(ancestors.list)
 	info := ancestors.list[aLen-1]
-	l.Debugf("ancestorDirList: Pop '%s'", info.Name())
+	if l.ShouldDebug("walkfs") {
+		l.Debugf("ancestorDirList: Pop '%s'", info.Name())
+	}
 	ancestors.list = ancestors.list[:aLen-1]
 	return info
 }
 
 func (ancestors *ancestorDirList) Contains(info FileInfo) bool {
-	l.Debugf("ancestorDirList: Contains '%s'", info.Name())
+	if l.ShouldDebug("walkfs") {
+		l.Debugf("ancestorDirList: Contains '%s'", info.Name())
+	}
 	for _, ancestor := range ancestors.list {
 		if ancestors.fs.SameFile(info, ancestor) {
 			return true

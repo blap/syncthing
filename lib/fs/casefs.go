@@ -10,7 +10,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -430,6 +432,45 @@ func (r *defaultRealCaser) realCase(name string) (string, error) {
 	realName := "."
 	if name == realName {
 		return realName, nil
+	}
+
+	// Fast path: if every component of name matches the cached listing
+	// of its parent directory directly, name is already in its real
+	// case and can be returned as-is, without allocating for Split and
+	// Join. The components are substrings of name itself, so this
+	// allocates nothing. Any component that does not match directly, or
+	// any unreadable parent listing, falls through to the loop below,
+	// which resolves case differences and errors exactly as before.
+	// The cache lock must be released before falling through, as the
+	// loop below locks it itself.
+	r.cache.mut.Lock()
+	fast := len(name) > 0 && name[len(name)-1] != os.PathSeparator
+	rest := name
+	parent := realName
+	for fast {
+		comp := rest
+		if i := strings.IndexByte(rest, os.PathSeparator); i >= 0 {
+			comp, rest = rest[:i], rest[i+1:]
+		} else {
+			rest = ""
+		}
+		node := r.cache.getExpireAdd(parent, r.fs)
+		if node.err != nil {
+			fast = false
+			break
+		}
+		if _, ok := node.children[comp]; !ok {
+			fast = false
+			break
+		}
+		if rest == "" {
+			break
+		}
+		parent = name[:len(name)-len(rest)]
+	}
+	r.cache.mut.Unlock()
+	if fast {
+		return name, nil
 	}
 
 	r.cache.mut.Lock()

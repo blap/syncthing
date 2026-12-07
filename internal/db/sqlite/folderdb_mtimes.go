@@ -15,10 +15,24 @@ func (s *folderDB) GetMtime(name string) (ondisk, virtual time.Time) {
 		Ondisk  int64
 		Virtual int64
 	}
-	if err := s.stmt(`
+	// Scan the row manually instead of Get/StructScan: the reflection
+	// costs a few bytes per call here. As before, any error (including
+	// no row) yields the zero times.
+	rows, err := s.stmt(`
 		SELECT m.ondisk, m.virtual FROM mtimes m
 		WHERE m.name = ?
-	`).Get(&res, name); err != nil {
+	`).Queryx(name)
+	if err != nil {
+		return time.Time{}, time.Time{}
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		return time.Time{}, time.Time{}
+	}
+	if err := rows.Scan(&res.Ondisk, &res.Virtual); err != nil {
+		return time.Time{}, time.Time{}
+	}
+	if err := rows.Err(); err != nil {
 		return time.Time{}, time.Time{}
 	}
 	return time.Unix(0, res.Ondisk), time.Unix(0, res.Virtual)

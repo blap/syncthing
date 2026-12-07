@@ -219,15 +219,27 @@ func (e encryptedModel) Request(req *Request) (RequestResponse, error) {
 	// with random data.
 
 	data := resp.Data()
+	var padded []byte
 	if len(data) < minPaddedSize {
-		nd := make([]byte, minPaddedSize)
-		copy(nd, data)
-		if _, err := rand.Read(nd[len(data):]); err != nil {
+		// The padded buffer comes from the small pool (cap 2048)
+		// instead of a fresh 1 KiB allocation per small block. No
+		// zeroing is needed beyond the pool's [:len] contract: the
+		// copied prefix overwrites [:len(data)] and rand.Read fills
+		// the whole remainder with fresh random bytes, so no stale
+		// pool bytes can reach the ciphertext. encryptBytes Seals
+		// into fresh output and does not retain data, so the buffer
+		// can go back to the pool right after the Seal.
+		padded = BufferPool.Get(minPaddedSize)
+		copy(padded, data)
+		if _, err := rand.Read(padded[len(data):]); err != nil {
 			panic("catastrophic randomness failure")
 		}
-		data = nd
+		data = padded
 	}
 	enc := encryptBytes(data, fileKey)
+	if padded != nil {
+		BufferPool.Put(padded)
+	}
 	resp.Close()
 	return rawResponse{enc}, nil
 }

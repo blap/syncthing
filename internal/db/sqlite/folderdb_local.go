@@ -7,9 +7,7 @@
 package sqlite
 
 import (
-	"database/sql"
 	"encoding/base64"
-	"errors"
 	"fmt"
 	"io"
 	"iter"
@@ -17,6 +15,7 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/jmoiron/sqlx"
 	"github.com/syncthing/syncthing/internal/db"
 	"github.com/syncthing/syncthing/internal/itererr"
 	"github.com/syncthing/syncthing/lib/osutil"
@@ -26,33 +25,47 @@ import (
 func (s *folderDB) GetDeviceFile(device protocol.DeviceID, file string) (protocol.FileInfo, bool, error) {
 	file = osutil.NormalizedFilename(file)
 
-	var ind indirectFI
+	// Scan the row manually instead of Get/StructScan: the reflection
+	// costs a few bytes per call here. Keep the SELECT and the Scan in
+	// sync.
+	var rows *sqlx.Rows
 	var err error
 	if device == protocol.LocalDeviceID {
 		// Fast path for the local device: probe by the cached
 		// localDeviceIdx instead of joining devices and formatting
 		// the device ID string per call. All production callers
 		// use LocalDeviceID here.
-		err = s.stmt(`
+		rows, err = s.stmt(`
 			SELECT fi.fiprotobuf, bl.blprotobuf FROM fileinfos fi
 			INNER JOIN files f on fi.sequence = f.sequence
 			LEFT JOIN blocklists bl ON bl.blocklist_hash = f.blocklist_hash
 			WHERE f.device_idx = {{.LocalDeviceIdx}} AND f.name_idx = (SELECT idx FROM file_names WHERE name = ?)
-		`).Get(&ind, file)
+		`).Queryx(file)
 	} else {
-		err = s.stmt(`
+		rows, err = s.stmt(`
 			SELECT fi.fiprotobuf, bl.blprotobuf FROM fileinfos fi
 			INNER JOIN files f on fi.sequence = f.sequence
 			LEFT JOIN blocklists bl ON bl.blocklist_hash = f.blocklist_hash
 			INNER JOIN devices d ON f.device_idx = d.idx
 			INNER JOIN file_names n ON f.name_idx = n.idx
 			WHERE d.device_id = ? AND n.name = ?
-		`).Get(&ind, device.String(), file)
-	}
-	if errors.Is(err, sql.ErrNoRows) {
-		return protocol.FileInfo{}, false, nil
+		`).Queryx(device.String(), file)
 	}
 	if err != nil {
+		return protocol.FileInfo{}, false, wrap(err)
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		if err := rows.Err(); err != nil {
+			return protocol.FileInfo{}, false, wrap(err)
+		}
+		return protocol.FileInfo{}, false, nil
+	}
+	var ind indirectFI
+	if err := rows.Scan(&ind.FiProtobuf, &ind.BlProtobuf); err != nil {
+		return protocol.FileInfo{}, false, wrap(err)
+	}
+	if err := rows.Err(); err != nil {
 		return protocol.FileInfo{}, false, wrap(err)
 	}
 	fi, err := ind.FileInfo()
@@ -63,29 +76,96 @@ func (s *folderDB) GetDeviceFile(device protocol.DeviceID, file string) (protoco
 }
 
 func (s *folderDB) AllLocalFiles(device protocol.DeviceID) (iter.Seq[protocol.FileInfo], func() error) {
-	it, errFn := iterStructs[indirectFI](s.stmt(`
+	// Scan the rows manually instead of iterStructs/StructScan: the
+	// Scan arguments are in exactly the SELECT column order below
+	// (fiprotobuf, blprotobuf) — keep the SELECT and the Scan in sync.
+	// The iterator closes the rows when it exits, as iterStructs did.
+	rows, err := s.stmt(`
 		SELECT fi.fiprotobuf, bl.blprotobuf FROM fileinfos fi
 		INNER JOIN files f on fi.sequence = f.sequence
 		LEFT JOIN blocklists bl ON bl.blocklist_hash = f.blocklist_hash
 		INNER JOIN devices d ON d.idx = f.device_idx
 		WHERE d.device_id = ?
-	`).Queryx(device.String()))
-	return itererr.Map(it, errFn, indirectFI.FileInfo)
+	`).Queryx(device.String())
+	if err != nil {
+		return func(_ func(protocol.FileInfo) bool) {}, func() error { return err }
+	}
+
+	var retErr error
+	it := func(yield func(indirectFI) bool) {
+		defer rows.Close()
+		for rows.Next() {
+			var ind indirectFI
+			if err := rows.Scan(&ind.FiProtobuf, &ind.BlProtobuf); err != nil {
+				retErr = err
+				break
+			}
+			if !yield(ind) {
+				return
+			}
+		}
+		if err := rows.Err(); err != nil && retErr == nil {
+			retErr = err
+		}
+	}
+	return itererr.Map(it, func() error { return retErr }, indirectFI.FileInfo)
 }
 
 func (s *folderDB) AllLocalFilesBySequence(device protocol.DeviceID, startSeq int64, limit int) (iter.Seq[protocol.FileInfo], func() error) {
 	if limit <= 0 {
 		limit = -1
 	}
-	it, errFn := iterStructs[indirectFI](s.stmt(`
-		SELECT fi.fiprotobuf, bl.blprotobuf FROM fileinfos fi
-		INNER JOIN files f on fi.sequence = f.sequence
-		LEFT JOIN blocklists bl ON bl.blocklist_hash = f.blocklist_hash
-		INNER JOIN devices d ON d.idx = f.device_idx
-		WHERE d.device_id = ? AND f.sequence >= ?
-		ORDER BY f.sequence LIMIT ?
-	`).Queryx(device.String(), startSeq, limit))
-	return itererr.Map(it, errFn, indirectFI.FileInfo)
+	// Scan the rows manually instead of iterStructs/StructScan: the
+	// Scan arguments are in exactly the SELECT column order below
+	// (fiprotobuf, blprotobuf) — keep the SELECT and the Scan in sync.
+	// The iterator closes the rows when it exits, as iterStructs did.
+	//
+	// For the local device, probe by the cached localDeviceIdx instead
+	// of joining devices and formatting the device ID string per call:
+	// the only production caller is the delta index send, always
+	// local. Remote devices keep the join.
+	var rows *sqlx.Rows
+	var err error
+	if device == protocol.LocalDeviceID {
+		rows, err = s.stmt(`
+			SELECT fi.fiprotobuf, bl.blprotobuf FROM fileinfos fi
+			INNER JOIN files f on fi.sequence = f.sequence
+			LEFT JOIN blocklists bl ON bl.blocklist_hash = f.blocklist_hash
+			WHERE f.device_idx = {{.LocalDeviceIdx}} AND f.sequence >= ?
+			ORDER BY f.sequence LIMIT ?
+		`).Queryx(startSeq, limit)
+	} else {
+		rows, err = s.stmt(`
+			SELECT fi.fiprotobuf, bl.blprotobuf FROM fileinfos fi
+			INNER JOIN files f on fi.sequence = f.sequence
+			LEFT JOIN blocklists bl ON bl.blocklist_hash = f.blocklist_hash
+			INNER JOIN devices d ON d.idx = f.device_idx
+			WHERE d.device_id = ? AND f.sequence >= ?
+			ORDER BY f.sequence LIMIT ?
+		`).Queryx(device.String(), startSeq, limit)
+	}
+	if err != nil {
+		return func(_ func(protocol.FileInfo) bool) {}, func() error { return err }
+	}
+
+	var retErr error
+	it := func(yield func(indirectFI) bool) {
+		defer rows.Close()
+		for rows.Next() {
+			var ind indirectFI
+			if err := rows.Scan(&ind.FiProtobuf, &ind.BlProtobuf); err != nil {
+				retErr = err
+				break
+			}
+			if !yield(ind) {
+				return
+			}
+		}
+		if err := rows.Err(); err != nil && retErr == nil {
+			retErr = err
+		}
+	}
+	return itererr.Map(it, func() error { return retErr }, indirectFI.FileInfo)
 }
 
 func (s *folderDB) AllLocalFilesWithPrefix(device protocol.DeviceID, prefix string) (iter.Seq[protocol.FileInfo], func() error) {
@@ -96,15 +176,40 @@ func (s *folderDB) AllLocalFilesWithPrefix(device protocol.DeviceID, prefix stri
 	prefix = osutil.NormalizedFilename(prefix)
 	end := prefixEnd(prefix)
 
-	it, errFn := iterStructs[indirectFI](s.stmt(`
+	// Scan the rows manually instead of iterStructs/StructScan: the
+	// Scan arguments are in exactly the SELECT column order below
+	// (fiprotobuf, blprotobuf) — keep the SELECT and the Scan in sync.
+	// The iterator closes the rows when it exits, as iterStructs did.
+	rows, err := s.stmt(`
 		SELECT fi.fiprotobuf, bl.blprotobuf FROM file_names n
 		CROSS JOIN files f ON f.name_idx = n.idx
 		INNER JOIN fileinfos fi ON fi.sequence = f.sequence
 		LEFT JOIN blocklists bl ON bl.blocklist_hash = f.blocklist_hash
 		INNER JOIN devices d ON d.idx = f.device_idx
 		WHERE d.device_id = ? AND n.name >= ? AND n.name < ?
-	`).Queryx(device.String(), prefix, end))
-	return itererr.Map(it, errFn, indirectFI.FileInfo)
+	`).Queryx(device.String(), prefix, end)
+	if err != nil {
+		return func(_ func(protocol.FileInfo) bool) {}, func() error { return err }
+	}
+
+	var retErr error
+	it := func(yield func(indirectFI) bool) {
+		defer rows.Close()
+		for rows.Next() {
+			var ind indirectFI
+			if err := rows.Scan(&ind.FiProtobuf, &ind.BlProtobuf); err != nil {
+				retErr = err
+				break
+			}
+			if !yield(ind) {
+				return
+			}
+		}
+		if err := rows.Err(); err != nil && retErr == nil {
+			retErr = err
+		}
+	}
+	return itererr.Map(it, func() error { return retErr }, indirectFI.FileInfo)
 }
 
 func (s *folderDB) AllLocalFilesWithBlocksHash(h []byte) (iter.Seq[db.FileMetadata], func() error) {
@@ -185,14 +290,27 @@ func (s *folderDB) AllLocalBlocksWithHash(hash []byte) (iter.Seq[db.BlockMapEntr
 }
 
 func (s *folderDB) ListDevicesForFolder() ([]protocol.DeviceID, error) {
-	var res []string
-	err := s.stmt(`
+	// Scan the rows manually instead of Select: the reflection costs a
+	// few bytes per call here. Keep the SELECT and the Scan in sync.
+	rows, err := s.stmt(`
 		SELECT DISTINCT d.device_id FROM counts s
 		INNER JOIN devices d ON d.idx = s.device_idx
 		WHERE s.count > 0 AND s.device_idx != {{.LocalDeviceIdx}}
 		ORDER BY d.device_id
-	`).Select(&res)
+	`).Queryx()
 	if err != nil {
+		return nil, wrap(err)
+	}
+	defer rows.Close()
+	var res []string
+	for rows.Next() {
+		var devStr string
+		if err := rows.Scan(&devStr); err != nil {
+			return nil, wrap(err)
+		}
+		res = append(res, devStr)
+	}
+	if err := rows.Err(); err != nil {
 		return nil, wrap(err)
 	}
 

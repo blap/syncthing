@@ -81,8 +81,8 @@ func TestSIVPoolConnectionRequest(t *testing.T) {
 			t.Fatalf("request %d: bad size %d", i, len(bs))
 		}
 	}
-	if got := e.sivPoolCount.Load(); got != 1 {
-		t.Fatalf("expected 1 SIV pool after 2 requests for one file, got %d", got)
+	if got := e.sivPoolCount.Load(); got != 2 {
+		t.Fatalf("expected 2 SIV pools after 2 requests for one file (folderKey name pool + fileKey block-hash pool), got %d", got)
 	}
 	mu.Lock()
 	hashes := append([][]byte(nil), seenHashes...)
@@ -97,12 +97,13 @@ func TestSIVPoolConnectionRequest(t *testing.T) {
 		}
 	}
 
-	// A second file gets its own pool.
+	// A second file gets its own block-hash pool; the name pool is
+	// shared (same folderKey).
 	if _, err := e.Request(context.Background(), &Request{Folder: "folder", Name: "other", Size: minPaddedSize, Hash: make([]byte, 32)}); err != nil {
 		t.Fatalf("second file request: %v", err)
 	}
-	if got := e.sivPoolCount.Load(); got != 2 {
-		t.Fatalf("expected 2 SIV pools after a second file, got %d", got)
+	if got := e.sivPoolCount.Load(); got != 3 {
+		t.Fatalf("expected 3 SIV pools after a second file (1 name pool + 2 block-hash pools), got %d", got)
 	}
 }
 
@@ -146,8 +147,8 @@ func TestSIVPoolModelRequest(t *testing.T) {
 		}
 		resp.Close()
 	}
-	if got := e.sivPoolCount.Load(); got != 1 {
-		t.Fatalf("expected 1 SIV pool after 2 requests for one file, got %d", got)
+	if got := e.sivPoolCount.Load(); got != 2 {
+		t.Fatalf("expected 2 SIV pools after 2 requests for one file (folderKey name pool + fileKey block-hash pool), got %d", got)
 	}
 
 	// Tampered hash must fail even after the AEAD was reused.

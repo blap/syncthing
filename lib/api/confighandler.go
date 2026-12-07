@@ -77,7 +77,11 @@ func (c *configMuxBuilder) registerFolders(path string) {
 	c.HandlerFunc(http.MethodPut, path, func(w http.ResponseWriter, r *http.Request) {
 		data, err := unmarshalToRawMessages(r.Body)
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
+			if errors.Is(err, errTooManyElements) {
+				http.Error(w, "too many folders (limit 10000)", http.StatusBadRequest)
+			} else {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+			}
 			return
 		}
 		if len(data) > maxConfigListElements {
@@ -119,7 +123,11 @@ func (c *configMuxBuilder) registerDevices(path string) {
 	c.HandlerFunc(http.MethodPut, path, func(w http.ResponseWriter, r *http.Request) {
 		data, err := unmarshalToRawMessages(r.Body)
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
+			if errors.Is(err, errTooManyElements) {
+				http.Error(w, "too many devices (limit 10000)", http.StatusBadRequest)
+			} else {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+			}
 			return
 		}
 		if len(data) > maxConfigListElements {
@@ -348,38 +356,179 @@ func (c *configMuxBuilder) adjustConfig(w http.ResponseWriter, r *http.Request) 
 		http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
 		return
 	}
-	// Count the folders/devices before decoding the whole config:
-	// config.ReadJSON allocates a full FolderConfiguration (448 B) /
-	// DeviceConfiguration (280 B) per element, so a 1 MiB body of ~210k
-	// nulls would transiently allocate ~677 MB before validation
-	// rejects it. Counting the raw elements first bounds that to the
-	// RawMessage slice (~29 MB). The same cap applies to the device
-	// list nested inside each folder.
-	var rawLists struct {
-		Folders []json.RawMessage `json:"folders"`
-		Devices []json.RawMessage `json:"devices"`
+	// Count the folders, devices and per-folder devices before
+	// decoding the whole config: config.ReadJSON allocates a full
+	// FolderConfiguration (448 B) / DeviceConfiguration (280 B) per
+	// element, so a 1 MiB body of ~200k nulls would transiently
+	// allocate ~677 MB before validation rejects it, and the old
+	// pre-scan below (Unmarshal into []json.RawMessage) cost ~31 MB
+	// itself. The scan walks the raw bytes once, counts the elements
+	// of the "folders", "devices" and "remoteIgnoredDevices" arrays
+	// and of the "devices" array nested in each folder, stops at the
+	// 10001st element of any of them, and allocates nothing. Keys are
+	// decoded as they close, resolving \u escapes, so e.g.
+	// "fold\u0065rs" is recognised as "folders". Strings with escapes
+	// and nested structures are skipped, so a "[" or "," inside a
+	// string never counts. Anything malformed is left for ReadJSON
+	// below to reject.
+	const (
+		scanOther = iota
+		scanTopObject
+		scanFoldersArray
+		scanTopDevicesArray
+		scanFolderObject
+		scanNestedDevicesArray
+	)
+	depth := 0
+	inString := false
+	escaped := false
+	var prevAt [4]byte // last significant byte at depths 1..3
+	keyStart, keyDepth := -1, -1
+	var keyBuf [32]byte // decoded bytes of the last key string
+	keyLen := -1        // decoded length of the last key string, -1 if it cannot match a target
+	var role [5]uint8   // role of the container at each depth (1..4)
+	var cnt [5]int      // element count (commas + 1) of a counted array
+	tooManyRole := uint8(scanOther)
+scan:
+	for i := 0; i < len(bs); i++ {
+		c := bs[i]
+		if inString {
+			if escaped {
+				escaped = false
+			} else if c == '\\' {
+				escaped = true
+			} else if c == '"' {
+				inString = false
+				if keyDepth == depth && keyStart >= 0 {
+					// Decode the key, resolving \u escapes so
+					// that e.g. "fold\u0065rs" matches "folders".
+					// Only \u escapes decoding to ASCII can yield
+					// a letter of a target key; any other escape,
+					// non-ASCII byte, or overlong key can never
+					// match (keyLen -1).
+					keyLen = 0
+					for j := keyStart; j < i && keyLen >= 0; {
+						c2 := bs[j]
+						if c2 != '\\' {
+							if c2 >= 0x80 || keyLen >= len(keyBuf) {
+								keyLen = -1
+								break
+							}
+							keyBuf[keyLen] = c2
+							keyLen++
+							j++
+							continue
+						}
+						if j+5 >= i || bs[j+1] != 'u' {
+							keyLen = -1
+							break
+						}
+						code := 0
+						okHex := true
+						for k := 0; k < 4; k++ {
+							h := bs[j+2+k]
+							code <<= 4
+							switch {
+							case h >= '0' && h <= '9':
+								code |= int(h - '0')
+							case h >= 'a' && h <= 'f':
+								code |= int(h-'a') + 10
+							case h >= 'A' && h <= 'F':
+								code |= int(h-'A') + 10
+							default:
+								okHex = false
+							}
+						}
+						if !okHex || code >= 0x80 || keyLen >= len(keyBuf) {
+							keyLen = -1
+							break
+						}
+						keyBuf[keyLen] = byte(code)
+						keyLen++
+						j += 6
+					}
+				}
+			}
+			continue
+		}
+		switch c {
+		case ' ', '\t', '\n', '\r':
+			// insignificant whitespace
+		case '"':
+			inString = true
+			if depth >= 1 && depth <= 3 && (prevAt[depth] == '{' || prevAt[depth] == ',') {
+				keyStart = i + 1
+				keyDepth = depth
+			} else {
+				keyDepth = -1
+			}
+			keyLen = -1
+		case '{', '[':
+			depth++
+			if depth >= 1 && depth <= 3 {
+				prevAt[depth] = c
+			}
+			if depth <= 4 {
+				if c == '[' {
+					switch {
+					case depth == 2 && keyDepth == 1 && keyLen >= 0 && bytes.Equal(keyBuf[:keyLen], []byte("folders")):
+						role[depth] = scanFoldersArray
+						cnt[depth] = 1
+					case depth == 2 && keyDepth == 1 && keyLen >= 0 && (bytes.Equal(keyBuf[:keyLen], []byte("devices")) || bytes.Equal(keyBuf[:keyLen], []byte("remoteIgnoredDevices"))):
+						role[depth] = scanTopDevicesArray
+						cnt[depth] = 1
+					case depth == 4 && role[3] == scanFolderObject && keyDepth == 3 && keyLen >= 0 && bytes.Equal(keyBuf[:keyLen], []byte("devices")):
+						role[depth] = scanNestedDevicesArray
+						cnt[depth] = 1
+					default:
+						role[depth] = scanOther
+					}
+				} else {
+					switch {
+					case depth == 1:
+						role[depth] = scanTopObject
+					case depth == 3 && role[2] == scanFoldersArray:
+						role[depth] = scanFolderObject
+					default:
+						role[depth] = scanOther
+					}
+				}
+			}
+		case '}', ']':
+			depth--
+			if depth < 0 {
+				depth = 0
+			}
+			if depth >= 1 && depth <= 3 {
+				prevAt[depth] = c
+			}
+		case ',':
+			if depth >= 1 && depth <= 3 {
+				prevAt[depth] = c
+			}
+			if depth == 2 || depth == 4 {
+				switch role[depth] {
+				case scanFoldersArray, scanTopDevicesArray, scanNestedDevicesArray:
+					cnt[depth]++
+					if cnt[depth] > maxConfigListElements {
+						tooManyRole = role[depth]
+						break scan
+					}
+				}
+			}
+		default:
+			if depth >= 1 && depth <= 3 {
+				prevAt[depth] = c
+			}
+		}
 	}
-	if err := json.Unmarshal(bs, &rawLists); err != nil {
-		// Malformed JSON: ReadJSON below would fail too.
-		slog.Error("Failed to decode posted config", slogutil.Error(err))
-		http.Error(w, err.Error(), http.StatusBadRequest)
+	if tooManyRole == scanNestedDevicesArray {
+		http.Error(w, "too many devices in folder (limit 10000)", http.StatusBadRequest)
 		return
 	}
-	if len(rawLists.Folders) > maxConfigListElements || len(rawLists.Devices) > maxConfigListElements {
+	if tooManyRole != scanOther {
 		http.Error(w, "too many folders or devices (limit 10000)", http.StatusBadRequest)
 		return
-	}
-	for _, rawFolder := range rawLists.Folders {
-		var rawDevices struct {
-			Devices []json.RawMessage `json:"devices"`
-		}
-		if err := json.Unmarshal(rawFolder, &rawDevices); err != nil {
-			continue // ReadJSON below reports malformed folders.
-		}
-		if len(rawDevices.Devices) > maxConfigListElements {
-			http.Error(w, "too many devices in folder (limit 10000)", http.StatusBadRequest)
-			return
-		}
 	}
 	to, err := config.ReadJSON(bytes.NewReader(bs), c.id)
 	if err != nil {
@@ -515,6 +664,11 @@ func (c *configMuxBuilder) adjustLDAP(w http.ResponseWriter, r *http.Request, ld
 // the transient allocation of decoding a 1 MiB body (see the call sites).
 const maxConfigListElements = 10000
 
+// errTooManyElements is returned by unmarshalToRawMessages when the body
+// holds more than maxConfigListElements elements; the callers translate
+// it into their specific message.
+var errTooManyElements = errors.New("too many elements (limit 10000)")
+
 // Unmarshals the content of the given body and stores it in to (i.e. to must be a pointer).
 func unmarshalTo(body io.ReadCloser, to any) error {
 	// Bounded read (see maxRequestBodySize): an unbounded body used to
@@ -532,9 +686,72 @@ func unmarshalTo(body io.ReadCloser, to any) error {
 }
 
 func unmarshalToRawMessages(body io.ReadCloser) ([]json.RawMessage, error) {
+	// Bounded read (see maxRequestBodySize): an unbounded body used to
+	// be allocated in full. Reading one byte past the limit detects an
+	// oversized body instead of silently truncating it.
+	bs, err := io.ReadAll(io.LimitReader(body, maxRequestBodySize+1))
+	body.Close()
+	if err != nil {
+		return nil, err
+	}
+	if len(bs) > maxRequestBodySize {
+		return nil, errors.New("request body too large")
+	}
+	// Count the elements of the top-level array before parsing it:
+	// unmarshalling into []json.RawMessage allocates ~140 B per
+	// element (~30 MB for a 1 MiB body of ~200k nulls) before the
+	// length check in the caller could reject it. The scan stops at
+	// the 10001st element and allocates nothing; it only counts when
+	// the body is a JSON array (anything else is left for Unmarshal
+	// to reject below). Strings with escapes and nested structures
+	// are skipped, so a "[" or "," inside a string never counts.
+	i := 0
+	for i < len(bs) && (bs[i] == ' ' || bs[i] == '\t' || bs[i] == '\n' || bs[i] == '\r') {
+		i++
+	}
+	if i < len(bs) && bs[i] == '[' {
+		depth := 0
+		inString := false
+		escaped := false
+		commas := 0
+	scan:
+		for ; i < len(bs); i++ {
+			c := bs[i]
+			if inString {
+				if escaped {
+					escaped = false
+				} else if c == '\\' {
+					escaped = true
+				} else if c == '"' {
+					inString = false
+				}
+				continue
+			}
+			switch c {
+			case '"':
+				inString = true
+			case '[', '{':
+				depth++
+			case ']', '}':
+				depth--
+				if depth == 0 {
+					break scan
+				}
+			case ',':
+				if depth == 1 {
+					commas++
+					if commas >= maxConfigListElements {
+						return nil, errTooManyElements
+					}
+				}
+			}
+		}
+	}
 	var data []json.RawMessage
-	err := unmarshalTo(body, &data)
-	return data, err
+	if err := json.Unmarshal(bs, &data); err != nil {
+		return nil, err
+	}
+	return data, nil
 }
 
 func (c *configMuxBuilder) finish(w http.ResponseWriter, waiter config.Waiter) {

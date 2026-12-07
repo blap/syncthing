@@ -2633,7 +2633,12 @@ func (m *model) generateClusterConfig(device protocol.DeviceID) (*protocol.Clust
 func (m *model) generateClusterConfigRLocked(device protocol.DeviceID) (*protocol.ClusterConfig, map[string]string) {
 	message := &protocol.ClusterConfig{}
 	folders := m.cfg.FolderList()
-	passwords := make(map[string]string, len(folders))
+	// Lazily allocated: only folders shared with an untrusted device
+	// contribute passwords, and in the common case there are none.
+	// A nil map is safe for the consumers: keysFromPasswords ranges
+	// over it (0 iterations) and ClusterConfig ignores it on plain
+	// connections.
+	var passwords map[string]string
 	for _, folderCfg := range folders {
 		if !folderCfg.SharedWith(device) {
 			continue
@@ -2683,6 +2688,9 @@ func (m *model) generateClusterConfigRLocked(device protocol.DeviceID) (*protoco
 				// for them.
 				if folderDevice.DeviceID == device {
 					protocolDevice.EncryptionPasswordToken = protocol.PasswordToken(m.keyGen, folderCfg.ID, folderDevice.EncryptionPassword)
+					if passwords == nil {
+						passwords = make(map[string]string)
+					}
 					passwords[folderCfg.ID] = folderDevice.EncryptionPassword
 				} else {
 					continue nextDevice

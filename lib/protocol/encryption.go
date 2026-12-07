@@ -99,10 +99,52 @@ func (e encryptedModel) Request(req *Request) (RequestResponse, error) {
 	// Figure out the real file name, offset and size from the encrypted /
 	// tweaked values.
 
-	realName, err := decryptName(req.Name, folderKey)
+	// Decrypt the file name with a pooled AES-SIV AEAD for this
+	// folderKey: NewAEAD costs ~1,200 B/5 allocs per Request, and the
+	// name is decrypted once per Request just like the block hash
+	// below. Same pool map and cap as the block-hash pool; the key of
+	// the map is the key material itself, so the folderKey pool and
+	// the fileKey pools share the map without collision. Sequential
+	// reuse is safe (s2v resets its internal state on every call);
+	// the AEAD is checked out, used once, and returned.
+	deslashedName, err := deslashify(req.Name)
 	if err != nil {
 		return nil, fmt.Errorf("decrypting name: %w", err)
 	}
+	encNameBytes, err := base32Hex.DecodeString(deslashedName)
+	if err != nil {
+		return nil, fmt.Errorf("decrypting name: %w", err)
+	}
+	var nameSIVPool *sync.Pool
+	if v, ok := e.sivPools.Load(*folderKey); ok {
+		nameSIVPool = v.(*sync.Pool)
+	} else if e.sivPoolCount.Add(1) <= fileKeyCacheEntries {
+		nameSIVPool = &sync.Pool{New: func() any {
+			aead, err := miscreant.NewAEAD(miscreantAlgo, folderKey[:], 0)
+			if err != nil {
+				panic("cipher failure: " + err.Error())
+			}
+			return aead
+		}}
+		if actual, loaded := e.sivPools.LoadOrStore(*folderKey, nameSIVPool); loaded {
+			nameSIVPool = actual.(*sync.Pool)
+			e.sivPoolCount.Add(-1)
+		}
+	} else {
+		e.sivPoolCount.Add(-1)
+	}
+	var decName []byte
+	if nameSIVPool != nil {
+		aead := nameSIVPool.Get().(cipher.AEAD)
+		decName, err = aead.Open(nil, nil, encNameBytes, nil)
+		nameSIVPool.Put(aead)
+	} else {
+		decName, err = decryptDeterministic(encNameBytes, folderKey, nil)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("decrypting name: %w", err)
+	}
+	realName := string(decName)
 	realSize := req.Size - blockOverhead
 	if req.Offset < 0 || req.BlockNo < 0 || int64(req.BlockNo) > req.Offset/blockOverhead {
 		return nil, newProtocolError(errors.New("invalid encrypted request offset or block number"), "request")
@@ -273,7 +315,39 @@ func (e encryptedConnection) Request(ctx context.Context, req *Request) ([]byte,
 		// block. We'll chop of the extra data later.
 		minPaddedSize)
 	encSize += blockOverhead
-	encName := encryptName(req.Name, folderKey)
+	// Encrypt the file name with a pooled AES-SIV AEAD for this
+	// folderKey: NewAEAD costs ~1,200 B/5 allocs per Request. Same
+	// pool map and cap as the block-hash pool below; the key of the
+	// map is the key material itself, so the folderKey pool and the
+	// fileKey pools share the map without collision. Sequential reuse
+	// is safe (s2v resets its internal state on every call); the AEAD
+	// is checked out, used once, and returned.
+	var nameSIVPool *sync.Pool
+	if v, ok := e.sivPools.Load(*folderKey); ok {
+		nameSIVPool = v.(*sync.Pool)
+	} else if e.sivPoolCount.Add(1) <= fileKeyCacheEntries {
+		nameSIVPool = &sync.Pool{New: func() any {
+			aead, err := miscreant.NewAEAD(miscreantAlgo, folderKey[:], 0)
+			if err != nil {
+				panic("cipher failure: " + err.Error())
+			}
+			return aead
+		}}
+		if actual, loaded := e.sivPools.LoadOrStore(*folderKey, nameSIVPool); loaded {
+			nameSIVPool = actual.(*sync.Pool)
+			e.sivPoolCount.Add(-1)
+		}
+	} else {
+		e.sivPoolCount.Add(-1)
+	}
+	var encName string
+	if nameSIVPool != nil {
+		aead := nameSIVPool.Get().(cipher.AEAD)
+		encName = slashify(base32Hex.EncodeToString(aead.Seal(nil, nil, []byte(req.Name), nil)))
+		nameSIVPool.Put(aead)
+	} else {
+		encName = encryptName(req.Name, folderKey)
+	}
 	encOffset := req.Offset + int64(req.BlockNo*blockOverhead)
 	// Encrypt the block hash with a pooled AES-SIV AEAD for this
 	// fileKey: NewAEAD costs ~1,200 B/5 allocs per block. Sequential
@@ -427,14 +501,41 @@ func encryptFileInfo(keyGen *KeyGenerator, fi FileInfo, folderKey *[keySize]byte
 	// A single AES-SIV AEAD is created for all blocks of the file instead
 	// of one per block (as encryptBlockHash does). The cipher keeps mutable
 	// internal state, so the AEAD must not escape this call or be shared
-	// between goroutines; sequential use within this call is safe.
-
+	// between goroutines; sequential use within this call is safe. The
+	// AEAD comes from a pool on the KeyGenerator keyed by this fileKey
+	// (NewAEAD costs ~1,200 B/5 allocs per file); it is checked out here
+	// and returned after the loop below. Above the pool-map cap, or when
+	// the KeyGenerator has no pools, a fresh AEAD is used instead.
 	var aead cipher.AEAD
+	var blockSIVPool *sync.Pool
 	if len(fi.Blocks) > 0 {
-		var err error
-		aead, err = miscreant.NewAEAD(miscreantAlgo, fileKey[:], 0)
-		if err != nil {
-			panic("cipher failure: " + err.Error())
+		if keyGen.sivPools != nil {
+			if v, ok := keyGen.sivPools.Load(*fileKey); ok {
+				blockSIVPool = v.(*sync.Pool)
+			} else if keyGen.sivPoolCount.Add(1) <= fileKeyCacheEntries {
+				blockSIVPool = &sync.Pool{New: func() any {
+					a, err := miscreant.NewAEAD(miscreantAlgo, fileKey[:], 0)
+					if err != nil {
+						panic("cipher failure: " + err.Error())
+					}
+					return a
+				}}
+				if actual, loaded := keyGen.sivPools.LoadOrStore(*fileKey, blockSIVPool); loaded {
+					blockSIVPool = actual.(*sync.Pool)
+					keyGen.sivPoolCount.Add(-1)
+				}
+			} else {
+				keyGen.sivPoolCount.Add(-1)
+			}
+		}
+		if blockSIVPool != nil {
+			aead = blockSIVPool.Get().(cipher.AEAD)
+		} else {
+			var err error
+			aead, err = miscreant.NewAEAD(miscreantAlgo, fileKey[:], 0)
+			if err != nil {
+				panic("cipher failure: " + err.Error())
+			}
 		}
 	}
 
@@ -457,6 +558,43 @@ func encryptFileInfo(keyGen *KeyGenerator, fi FileInfo, folderKey *[keySize]byte
 		}
 		offset += int64(size)
 	}
+	if blockSIVPool != nil {
+		blockSIVPool.Put(aead)
+	}
+
+	// Encrypt the file name with a pooled AES-SIV AEAD for this
+	// folderKey, from the same pool map on the KeyGenerator as the
+	// block AEAD above (~1,200 B/5 allocs saved per file). Above the
+	// pool-map cap, or when the KeyGenerator has no pools, the
+	// unpooled encryptName is used instead.
+	var nameSIVPool *sync.Pool
+	if keyGen.sivPools != nil {
+		if v, ok := keyGen.sivPools.Load(*folderKey); ok {
+			nameSIVPool = v.(*sync.Pool)
+		} else if keyGen.sivPoolCount.Add(1) <= fileKeyCacheEntries {
+			nameSIVPool = &sync.Pool{New: func() any {
+				a, err := miscreant.NewAEAD(miscreantAlgo, folderKey[:], 0)
+				if err != nil {
+					panic("cipher failure: " + err.Error())
+				}
+				return a
+			}}
+			if actual, loaded := keyGen.sivPools.LoadOrStore(*folderKey, nameSIVPool); loaded {
+				nameSIVPool = actual.(*sync.Pool)
+				keyGen.sivPoolCount.Add(-1)
+			}
+		} else {
+			keyGen.sivPoolCount.Add(-1)
+		}
+	}
+	var encName string
+	if nameSIVPool != nil {
+		nameAEAD := nameSIVPool.Get().(cipher.AEAD)
+		encName = slashify(base32Hex.EncodeToString(nameAEAD.Seal(nil, nil, []byte(fi.Name), nil)))
+		nameSIVPool.Put(nameAEAD)
+	} else {
+		encName = encryptName(fi.Name, folderKey)
+	}
 
 	// Construct the fake FileInfo. This is mostly just a wrapper around the
 	// encrypted FileInfo and fake block list. We'll represent symlinks as
@@ -469,7 +607,7 @@ func encryptFileInfo(keyGen *KeyGenerator, fi FileInfo, folderKey *[keySize]byte
 		typ = FileInfoTypeDirectory
 	}
 	enc := FileInfo{
-		Name:        encryptName(fi.Name, folderKey),
+		Name:        encName,
 		Type:        typ,
 		Permissions: 0o644,
 		ModifiedS:   1234567890, // Sat Feb 14 00:31:30 CET 2009
@@ -514,10 +652,51 @@ func decryptFileInfos(keyGen *KeyGenerator, files []FileInfo, folderKey *[keySiz
 // DecryptFileInfo extracts the encrypted portion of a FileInfo, decrypts it
 // and returns that.
 func DecryptFileInfo(keyGen *KeyGenerator, fi FileInfo, folderKey *[keySize]byte) (FileInfo, error) {
-	realName, err := decryptName(fi.Name, folderKey)
+	// Decrypt the file name with a pooled AES-SIV AEAD for this
+	// folderKey, from the pool map on the KeyGenerator (same map as
+	// encryptFileInfo above; ~1,200 B/5 allocs saved per file). Above
+	// the pool-map cap, or when the KeyGenerator has no pools, the
+	// unpooled decryptName is used instead.
+	deslashedName, err := deslashify(fi.Name)
 	if err != nil {
 		return FileInfo{}, err
 	}
+	encNameBytes, err := base32Hex.DecodeString(deslashedName)
+	if err != nil {
+		return FileInfo{}, err
+	}
+	var nameSIVPool *sync.Pool
+	if keyGen.sivPools != nil {
+		if v, ok := keyGen.sivPools.Load(*folderKey); ok {
+			nameSIVPool = v.(*sync.Pool)
+		} else if keyGen.sivPoolCount.Add(1) <= fileKeyCacheEntries {
+			nameSIVPool = &sync.Pool{New: func() any {
+				a, err := miscreant.NewAEAD(miscreantAlgo, folderKey[:], 0)
+				if err != nil {
+					panic("cipher failure: " + err.Error())
+				}
+				return a
+			}}
+			if actual, loaded := keyGen.sivPools.LoadOrStore(*folderKey, nameSIVPool); loaded {
+				nameSIVPool = actual.(*sync.Pool)
+				keyGen.sivPoolCount.Add(-1)
+			}
+		} else {
+			keyGen.sivPoolCount.Add(-1)
+		}
+	}
+	var decName []byte
+	if nameSIVPool != nil {
+		aead := nameSIVPool.Get().(cipher.AEAD)
+		decName, err = aead.Open(nil, nil, encNameBytes, nil)
+		nameSIVPool.Put(aead)
+	} else {
+		decName, err = decryptDeterministic(encNameBytes, folderKey, nil)
+	}
+	if err != nil {
+		return FileInfo{}, err
+	}
+	realName := string(decName)
 
 	fileKey := keyGen.FileKey(realName, folderKey)
 	dec, err := DecryptBytes(fi.Encrypted, fileKey)
@@ -660,14 +839,27 @@ type KeyGenerator struct {
 	mut        sync.Mutex
 	folderKeys *lru.TwoQueueCache[folderKeyCacheKey, *[keySize]byte]
 	fileKeys   *lru.TwoQueueCache[fileKeyCacheKey, *[keySize]byte]
+	// Pools of AES-SIV AEADs, one pool per key, shared by all
+	// connections: encryptFileInfo/DecryptFileInfo are free functions
+	// and only reach the pools through the KeyGenerator they already
+	// take as a parameter. Pointers, not values: copying a sync.Map
+	// or atomic.Int64 would copy a lock (vet copylocks). The map is
+	// capped at fileKeyCacheEntries pools; above the cap a fresh AEAD
+	// is used. The key of the map is the key material itself, so one
+	// map serves folderKeys (names) and fileKeys (block hashes and
+	// file payloads).
+	sivPools     *sync.Map // [32]byte -> *sync.Pool of cipher.AEAD
+	sivPoolCount *atomic.Int64
 }
 
 func NewKeyGenerator() *KeyGenerator {
 	folderKeys, _ := lru.New2Q[folderKeyCacheKey, *[keySize]byte](folderKeyCacheEntries)
 	fileKeys, _ := lru.New2Q[fileKeyCacheKey, *[keySize]byte](fileKeyCacheEntries)
 	return &KeyGenerator{
-		folderKeys: folderKeys,
-		fileKeys:   fileKeys,
+		folderKeys:   folderKeys,
+		fileKeys:     fileKeys,
+		sivPools:     &sync.Map{},
+		sivPoolCount: new(atomic.Int64),
 	}
 }
 

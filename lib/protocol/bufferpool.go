@@ -59,10 +59,14 @@ func (p *bufferPool) Get(size int) []byte {
 			// the box must never alias a live buffer.
 			bs := *box
 			p.smallBoxes.Put(box)
-			// Clear, as in the bucket path below (upstream fix
-			// in 604b5e16): a reused buffer must not leak stale
-			// bytes to the caller.
-			clear(bs[:cap(bs)])
+			// Clear only the returned [:size]: the caller sees a
+			// zeroed slice, and clearing the whole 2048-byte buffer
+			// for a few dozen bytes would be pure waste. Contract:
+			// only [:len] is zeroed — bytes beyond len may hold
+			// stale data, so no caller may read past len (none does;
+			// there is no append or reslice to [:cap] on a pooled
+			// buffer anywhere in the repo).
+			clear(bs[:size])
 			return bs[:size]
 		}
 		p.misses.Add(1)
@@ -81,10 +85,16 @@ func (p *bufferPool) Get(size int) []byte {
 			// the box must never alias a live buffer.
 			bs := *box
 			p.boxes.Put(box)
-			// Clear the pooled buffer before handing it out:
-			// a reused buffer must not leak stale bytes to the
-			// caller (upstream fix in 604b5e16).
-			clear(bs[:cap(bs)])
+			// Clear only the returned [:size]: a reused buffer must
+			// not leak stale bytes to the caller (upstream fix in
+			// 604b5e16), but clearing the whole bucket capacity for
+			// a smaller request is pure waste — e.g. a 4 KiB Get
+			// from the 128 KiB bucket. Contract: only [:len] is
+			// zeroed — bytes beyond len may hold stale data, so no
+			// caller may read past len (none does; there is no
+			// append or reslice to [:cap] on a pooled buffer
+			// anywhere in the repo).
+			clear(bs[:size])
 			return bs[:size]
 		}
 	}

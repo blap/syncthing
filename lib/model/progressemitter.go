@@ -30,6 +30,13 @@ type ProgressEmitter struct {
 	evLogger           events.Logger
 	mut                sync.Mutex
 
+	// Scratch space reused across computeProgressUpdates calls to avoid
+	// allocating the active pullers slice per (connection, folder) per
+	// tick. Only touched by computeProgressUpdates, which runs on the
+	// emitter's single goroutine (Serve, under mut), and the slice never
+	// escapes update.
+	activePullers []*sharedPullerState
+
 	timer *time.Timer
 }
 
@@ -149,13 +156,14 @@ func (t *ProgressEmitter) computeProgressUpdates() []progressUpdate {
 				t.sentDownloadStates[id] = state
 			}
 
-			activePullers := make([]*sharedPullerState, 0, len(pullers))
+			activePullers := t.activePullers[:0]
 			for _, puller := range pullers {
 				if puller.folder != folder || puller.file.IsSymlink() || puller.file.IsDirectory() || len(puller.file.Blocks) <= t.minBlocks {
 					continue
 				}
 				activePullers = append(activePullers, puller)
 			}
+			t.activePullers = activePullers
 
 			// For every new puller that hasn't yet been seen, it will send all the blocks the puller has available
 			// For every existing puller, it will check for new blocks, and send update for the new blocks only

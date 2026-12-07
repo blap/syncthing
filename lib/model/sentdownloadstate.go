@@ -26,6 +26,10 @@ type sentFolderFileDownloadState struct {
 // to some remote device for a specific folder.
 type sentFolderDownloadState struct {
 	files map[string]*sentFolderFileDownloadState
+	// Scratch space reused across update calls to avoid allocating a
+	// membership map per tick. Only touched by update, which runs on the
+	// progress emitter's single goroutine.
+	seen map[string]struct{}
 }
 
 // update takes a set of currently active sharedPullerStates, and returns a list
@@ -33,7 +37,15 @@ type sentFolderDownloadState struct {
 func (s *sentFolderDownloadState) update(pullers []*sharedPullerState) []protocol.FileDownloadProgressUpdate {
 	var name string
 	var updates []protocol.FileDownloadProgressUpdate
-	seen := make(map[string]struct{}, len(pullers))
+	seen := s.seen
+	if seen == nil {
+		seen = make(map[string]struct{}, len(pullers))
+		s.seen = seen
+	} else {
+		// Drop memberships from the previous tick; the map never
+		// escapes this call, it is only used for membership tests.
+		clear(seen)
+	}
 
 	for _, puller := range pullers {
 		name = puller.file.Name

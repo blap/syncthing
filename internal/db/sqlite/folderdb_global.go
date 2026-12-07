@@ -151,14 +151,40 @@ func (s *folderDB) neededGlobalFilesLocal(selectOpts string, limit, offset int) 
 	if strings.Contains(selectOpts, "g.size") || strings.Contains(selectOpts, "g.modified") {
 		join = "JOIN"
 	}
-	it, errFn := iterStructs[indirectFI](s.stmt(`
+	// Scan the rows manually instead of iterStructs[indirectFI]:
+	// the reflection in StructScan costs a few bytes per row here. The
+	// Scan arguments below are in exactly the SELECT column order
+	// above (fiprotobuf, blprotobuf, name, size, modified) — keep
+	// the SELECT and the Scan in sync. The iterator closes the
+	// rows when it exits, as iterStructs did.
+	rows, err := s.stmt(`
 		SELECT fi.fiprotobuf, bl.blprotobuf, n.name, g.size, g.modified FROM file_names n
 		`+join+` files g ON g.name_idx = n.idx
 		INNER JOIN fileinfos fi ON fi.sequence = g.sequence
 		LEFT JOIN blocklists bl ON bl.blocklist_hash = g.blocklist_hash
 		WHERE g.local_flags & {{.FlagLocalIgnored}} = 0 AND g.local_flags & {{.FlagLocalNeeded}} != 0
-	`+selectOpts).Queryx(limit, offset))
-	return itererr.Map(it, errFn, indirectFI.FileInfo)
+	`+selectOpts).Queryx(limit, offset)
+	var retErr error
+	if err != nil {
+		return func(_ func(protocol.FileInfo) bool) {}, func() error { return err }
+	}
+	it := func(yield func(indirectFI) bool) {
+		defer rows.Close()
+		for rows.Next() {
+			var ind indirectFI
+			if err := rows.Scan(&ind.FiProtobuf, &ind.BlProtobuf, &ind.Name, &ind.Size, &ind.Modified); err != nil {
+				retErr = err
+				break
+			}
+			if !yield(ind) {
+				return
+			}
+		}
+		if err := rows.Err(); err != nil && retErr == nil {
+			retErr = err
+		}
+	}
+	return itererr.Map(it, func() error { return retErr }, indirectFI.FileInfo)
 }
 
 func (s *folderDB) neededGlobalFilesRemote(device protocol.DeviceID, selectOpts string, limit, offset int) (iter.Seq[protocol.FileInfo], func() error) {
@@ -186,11 +212,7 @@ func (s *folderDB) neededGlobalFilesRemote(device protocol.DeviceID, selectOpts 
 	if err := s.stmt(`
 		SELECT idx FROM devices WHERE device_id = ?
 	`).Get(&deviceIdx, device.String()); err != nil && !errors.Is(err, sql.ErrNoRows) {
-		it, errFn := iterStructs[indirectFI](nil, err)
-		return itererr.Map(it, errFn, func(ind indirectFI) (protocol.FileInfo, error) {
-			ind.SkipBlocks = true
-			return ind.FileInfo()
-		})
+		return func(_ func(protocol.FileInfo) bool) {}, func() error { return err }
 	}
 
 	// file_names leads the join, pinned with CROSS JOIN: starting
@@ -208,7 +230,13 @@ func (s *folderDB) neededGlobalFilesRemote(device protocol.DeviceID, selectOpts 
 	if strings.Contains(selectOpts, "g.size") || strings.Contains(selectOpts, "g.modified") {
 		join = "JOIN"
 	}
-	it, errFn := iterStructs[indirectFI](s.stmt(`
+	// Scan the rows manually instead of iterStructs[indirectFI]:
+	// the reflection in StructScan costs a few bytes per row here. The
+	// Scan arguments below are in exactly the SELECT column order
+	// above (fiprotobuf, num_blocks, name, size, modified) — keep
+	// the SELECT and the Scan in sync. The iterator closes the
+	// rows when it exits, as iterStructs did.
+	rows, err := s.stmt(`
 		SELECT fi.fiprotobuf, g.num_blocks, n.name, g.size, g.modified FROM file_names n
 		`+join+` files g ON g.name_idx = n.idx
 		INNER JOIN fileinfos fi ON fi.sequence = g.sequence
@@ -226,8 +254,28 @@ func (s *folderDB) neededGlobalFilesRemote(device protocol.DeviceID, selectOpts 
 		deviceIdx,
 		limit,
 		offset,
-	))
-	return itererr.Map(it, errFn, func(ind indirectFI) (protocol.FileInfo, error) {
+	)
+	var retErr error
+	if err != nil {
+		return func(_ func(protocol.FileInfo) bool) {}, func() error { return err }
+	}
+	it := func(yield func(indirectFI) bool) {
+		defer rows.Close()
+		for rows.Next() {
+			var ind indirectFI
+			if err := rows.Scan(&ind.FiProtobuf, &ind.NumBlocks, &ind.Name, &ind.Size, &ind.Modified); err != nil {
+				retErr = err
+				break
+			}
+			if !yield(ind) {
+				return
+			}
+		}
+		if err := rows.Err(); err != nil && retErr == nil {
+			retErr = err
+		}
+	}
+	return itererr.Map(it, func() error { return retErr }, func(ind indirectFI) (protocol.FileInfo, error) {
 		ind.SkipBlocks = true
 		return ind.FileInfo()
 	})

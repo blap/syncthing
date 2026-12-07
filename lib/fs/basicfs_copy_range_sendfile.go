@@ -10,6 +10,7 @@ package fs
 
 import (
 	"io"
+	"math"
 	"syscall"
 )
 
@@ -44,6 +45,17 @@ func copyRangeSendFile(src, dst basicFile, srcOffset, dstOffset, size int64) err
 	}
 
 	for size > 0 {
+		// Cap the per-iteration request at math.MaxInt32: on 32-bit
+		// platforms int is 32 bits wide, so converting a larger
+		// remaining size would truncate (a remaining size that is a
+		// multiple of 4 GiB would request a length of 0, which the
+		// syscall reports as (0, nil) and the loop below turns into
+		// io.ErrUnexpectedEOF).
+		chunk := size
+		if chunk > math.MaxInt32 {
+			chunk = math.MaxInt32
+		}
+
 		// From the MAN page:
 		//
 		// If offset is not NULL, then it points to a variable holding the file offset from which sendfile() will start
@@ -52,7 +64,7 @@ func copyRangeSendFile(src, dst basicFile, srcOffset, dstOffset, size int64) err
 		// file offset of in_fd; otherwise the current file offset is adjusted to reflect the number of bytes read from
 		// in_fd.
 		n, err := withFileDescriptors(dst, src, func(dstFd, srcFd uintptr) (int, error) {
-			return syscall.Sendfile(int(dstFd), int(srcFd), &srcOffset, int(size))
+			return syscall.Sendfile(int(dstFd), int(srcFd), &srcOffset, int(chunk))
 		})
 		if n == 0 && err == nil {
 			err = io.ErrUnexpectedEOF

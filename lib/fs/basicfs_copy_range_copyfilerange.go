@@ -10,6 +10,7 @@ package fs
 
 import (
 	"io"
+	"math"
 	"syscall"
 
 	"golang.org/x/sys/unix"
@@ -21,6 +22,17 @@ func init() {
 
 func copyRangeCopyFileRange(src, dst basicFile, srcOffset, dstOffset, size int64) error {
 	for size > 0 {
+		// Cap the per-iteration request at math.MaxInt32: on 32-bit
+		// platforms int is 32 bits wide, so converting a larger
+		// remaining size would truncate (a remaining size that is a
+		// multiple of 4 GiB would request a length of 0, which the
+		// syscall reports as (0, nil) and the loop below turns into
+		// io.ErrUnexpectedEOF).
+		chunk := size
+		if chunk > math.MaxInt32 {
+			chunk = math.MaxInt32
+		}
+
 		// From MAN page:
 		//
 		// If off_in is not NULL, then off_in must point to a buffer that
@@ -30,7 +42,7 @@ func copyRangeCopyFileRange(src, dst basicFile, srcOffset, dstOffset, size int64
 		//
 		// Also, even if explicitly not stated, the same is true for dstOffset
 		n, err := withFileDescriptors(src, dst, func(srcFd, dstFd uintptr) (int, error) {
-			return unix.CopyFileRange(int(srcFd), &srcOffset, int(dstFd), &dstOffset, int(size), 0)
+			return unix.CopyFileRange(int(srcFd), &srcOffset, int(dstFd), &dstOffset, int(chunk), 0)
 		})
 		if n == 0 && err == nil {
 			return io.ErrUnexpectedEOF

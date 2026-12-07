@@ -139,12 +139,21 @@ func (s *folderDB) Update(device protocol.DeviceID, fs []protocol.FileInfo, opti
 	// (Do NOT fix this by changing OR REPLACE to ON CONFLICT: that
 	// would keep the old local sequence and the indexids_seq trigger,
 	// which only fires AFTER INSERT, would not advance the sequence.)
+	//
+	// The seqNames map below is also built over the whole batch, so
+	// it rejects a sequence reused for a different name inside this
+	// batch too: without that, a duplicate whose two occurrences
+	// fall in different 100-row flushes would silently delete the
+	// first file's row, as the flushes run INSERT OR REPLACE
+	// independently and the loop guard only sees consecutive files.
 	if device != protocol.LocalDeviceID && len(fs) > 0 {
 		seqNames := make(map[int64]string, len(fs))
 		for _, f := range fs {
-			if _, ok := seqNames[f.Sequence]; !ok {
-				seqNames[f.Sequence] = osutil.NormalizedFilename(f.Name)
+			name := osutil.NormalizedFilename(f.Name)
+			if prev, ok := seqNames[f.Sequence]; ok && prev != name {
+				return fmt.Errorf("duplicate remote sequence number %d for %q", f.Sequence, name)
 			}
+			seqNames[f.Sequence] = name
 		}
 		seqs := make([]int64, 0, len(seqNames))
 		for seq := range seqNames {
@@ -464,8 +473,9 @@ func (s *folderDB) Update(device protocol.DeviceID, fs []protocol.FileInfo, opti
 		}
 
 		// Reject a repeated remote sequence inside this batch
-		// (consecutive files; the pre-check above covers the
-		// cross-batch case). The files row itself is only
+		// (consecutive files; the pre-check above now also covers
+		// non-consecutive duplicates in the batch, this guard is
+		// kept as a backstop). The files row itself is only
 		// inserted in flush, below.
 		if device != protocol.LocalDeviceID {
 			if i > 0 && f.Sequence == prevRemoteSeq {

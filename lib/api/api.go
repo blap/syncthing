@@ -108,7 +108,9 @@ type service struct {
 	suture.Service
 
 	id                   protocol.DeviceID
-	idStr                string // cached id.String(); the device ID never changes at runtime
+	idStr                string                       // cached id.String(); the device ID never changes at runtime
+	deviceIDStrs         map[protocol.DeviceID]string // cached DeviceID.String() for discovery; guarded by deviceIDStrsMut
+	deviceIDStrsMut      sync.Mutex
 	cfg                  config.Wrapper
 	statics              *staticsServer
 	model                model.Model
@@ -1221,40 +1223,70 @@ func (s *service) getSystemStatus(w http.ResponseWriter, _ *http.Request) {
 	runtime.ReadMemStats(&m)
 
 	tilde, _ := fs.ExpandTilde("~")
-	res := make(map[string]any)
 	myID := s.idStr
 	if myID == "" {
 		// Service built without New (tests): fall back to computing it.
 		myID = s.id.String()
 	}
-	res["myID"] = myID
-	res["goroutines"] = runtime.NumGoroutine()
-	res["alloc"] = m.Alloc
-	res["sys"] = m.Sys - m.HeapReleased
-	res["tilde"] = tilde
-	if s.cfg.Options().LocalAnnEnabled || s.cfg.Options().GlobalAnnEnabled {
-		res["discoveryEnabled"] = true
+	opts := s.cfg.Options()
+	// Anonymous struct instead of a map: the encoder emits struct
+	// fields in declaration order, so the fields are declared in the
+	// alphabetical order of the keys to keep the output byte-identical
+	// to the map form. The four discovery keys only exist when
+	// announcement is enabled, so they are pointers: nil (omitted)
+	// when disabled, non-nil (emitted even when the map is empty)
+	// when enabled.
+	res := struct {
+		Alloc                   uint64                                       `json:"alloc"`
+		ConnectionServiceStatus map[string]connections.ListenerStatusEntry   `json:"connectionServiceStatus"`
+		CPUPercent              int                                          `json:"cpuPercent"`
+		DiscoveryEnabled        *bool                                        `json:"discoveryEnabled,omitempty"`
+		DiscoveryErrors         *map[string]*string                          `json:"discoveryErrors,omitempty"`
+		DiscoveryMethods        *int                                         `json:"discoveryMethods,omitempty"`
+		DiscoveryStatus         *map[string]discoveryStatusEntry             `json:"discoveryStatus,omitempty"`
+		Goroutines              int                                          `json:"goroutines"`
+		GUIAddressOverridden    bool                                         `json:"guiAddressOverridden"`
+		GUIAddressUsed          string                                       `json:"guiAddressUsed"`
+		LastDialStatus          map[string]connections.ConnectionStatusEntry `json:"lastDialStatus"`
+		MyID                    string                                       `json:"myID"`
+		PathSeparator           string                                       `json:"pathSeparator"`
+		StartTime               time.Time                                    `json:"startTime"`
+		Sys                     uint64                                       `json:"sys"`
+		Tilde                   string                                       `json:"tilde"`
+		Uptime                  int                                          `json:"uptime"`
+		URVersionMax            int                                          `json:"urVersionMax"`
+	}{
+		Alloc:                   m.Alloc,
+		ConnectionServiceStatus: s.connectionsService.ListenerStatus(),
+		CPUPercent:              0, // deprecated from API
+		Goroutines:              runtime.NumGoroutine(),
+		GUIAddressOverridden:    s.cfg.GUI().IsOverridden(),
+		GUIAddressUsed:          s.listenerAddr.String(),
+		LastDialStatus:          s.connectionsService.ConnectionStatus(),
+		MyID:                    myID,
+		PathSeparator:           string(filepath.Separator),
+		StartTime:               ur.StartTime,
+		Sys:                     m.Sys - m.HeapReleased,
+		Tilde:                   tilde,
+		Uptime:                  s.urService.UptimeS(),
+		URVersionMax:            ur.Version,
+	}
+	if opts.LocalAnnEnabled || opts.GlobalAnnEnabled {
+		enabled := true
 		discoStatus := s.discoverer.ChildErrors()
-		res["discoveryStatus"] = discoveryStatusMap(discoStatus)
-		res["discoveryMethods"] = len(discoStatus) // DEPRECATED: Redundant, only for backwards compatibility, should be removed.
 		discoErrors := make(map[string]*string, len(discoStatus))
 		for s, e := range discoStatus {
 			if e != nil {
 				discoErrors[s] = errorString(e)
 			}
 		}
-		res["discoveryErrors"] = discoErrors // DEPRECATED: Redundant, only for backwards compatibility, should be removed.
+		methods := len(discoStatus) // DEPRECATED: Redundant, only for backwards compatibility, should be removed.
+		status := discoveryStatusMap(discoStatus)
+		res.DiscoveryEnabled = &enabled
+		res.DiscoveryErrors = &discoErrors
+		res.DiscoveryMethods = &methods
+		res.DiscoveryStatus = &status
 	}
-
-	res["connectionServiceStatus"] = s.connectionsService.ListenerStatus()
-	res["lastDialStatus"] = s.connectionsService.ConnectionStatus()
-	res["cpuPercent"] = 0 // deprecated from API
-	res["pathSeparator"] = string(filepath.Separator)
-	res["urVersionMax"] = ur.Version
-	res["uptime"] = s.urService.UptimeS()
-	res["startTime"] = ur.StartTime
-	res["guiAddressOverridden"] = s.cfg.GUI().IsOverridden()
-	res["guiAddressUsed"] = s.listenerAddr.String()
 
 	sendJSON(w, res)
 }
@@ -1466,10 +1498,24 @@ func (s *service) getSystemDiscovery(w http.ResponseWriter, _ *http.Request) {
 	if s.discoverer != nil {
 		// Device ids can't be marshalled as keys so we need to manually
 		// rebuild this map using strings. Discoverer may be nil if discovery
-		// has not started yet.
-		for device, entry := range s.discoverer.Cache() {
-			devices[device.String()] = entry
+		// has not started yet. The string form of a device ID never
+		// changes, so it is cached; entries for removed devices stay in
+		// the map (~56 B each, bounded by the number of devices ever
+		// seen). The handlers run concurrently, so the cache is guarded
+		// by a mutex.
+		s.deviceIDStrsMut.Lock()
+		if s.deviceIDStrs == nil {
+			s.deviceIDStrs = make(map[protocol.DeviceID]string)
 		}
+		for device, entry := range s.discoverer.Cache() {
+			str, ok := s.deviceIDStrs[device]
+			if !ok {
+				str = device.String()
+				s.deviceIDStrs[device] = str
+			}
+			devices[str] = entry
+		}
+		s.deviceIDStrsMut.Unlock()
 	}
 
 	sendJSON(w, devices)
@@ -1722,14 +1768,23 @@ func (*service) getDeviceID(w http.ResponseWriter, r *http.Request) {
 func (*service) getLang(w http.ResponseWriter, r *http.Request) {
 	lang := r.Header.Get("Accept-Language")
 	weights := make(map[string]float64)
+	n := 0
 	for l := range strings.SplitSeq(lang, ",") {
-		parts := strings.SplitN(l, ";", 2)
-		code := strings.ToLower(strings.TrimSpace(parts[0]))
+		// Cap the number of entries: the header is bounded by
+		// MaxHeaderBytes (1 MiB), and a pathological header with
+		// ~60k codes would otherwise amplify into ~9.5 MB of
+		// transient map entries. Real headers carry < 10 codes.
+		if n >= 64 {
+			break
+		}
+		n++
+		code, rest, _ := strings.Cut(l, ";")
+		code = strings.ToLower(strings.TrimSpace(code))
 		weights[code] = 1.0
-		if len(parts) < 2 {
+		if rest == "" {
 			continue
 		}
-		weight := strings.ToLower(strings.TrimSpace(parts[1]))
+		weight := strings.ToLower(strings.TrimSpace(rest))
 		if !strings.HasPrefix(weight, "q=") {
 			continue
 		}

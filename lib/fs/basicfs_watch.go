@@ -79,10 +79,14 @@ func (f *BasicFilesystem) watchLoop(ctx context.Context, name string, roots []st
 			// When next scheduling a scan, do it on the entire folder as events have been lost.
 			select {
 			case outChan <- Event{Name: name, Type: NonRemove}:
-				l.Debugln(f.Type(), f.URI(), "Watch: Event overflow, send \".\"")
+				if l.ShouldDebug("fs") {
+					l.Debugln(f.Type(), f.URI(), "Watch: Event overflow, send \".\"")
+				}
 			case <-ctx.Done():
 				notify.Stop(backendChan)
-				l.Debugln(f.Type(), f.URI(), "Watch: Stopped")
+				if l.ShouldDebug("fs") {
+					l.Debugln(f.Type(), f.URI(), "Watch: Stopped")
+				}
 				return
 			}
 		}
@@ -92,7 +96,9 @@ func (f *BasicFilesystem) watchLoop(ctx context.Context, name string, roots []st
 			evPath := ev.Path()
 
 			if !utf8.ValidString(evPath) {
-				l.Debugln(f.Type(), f.URI(), "Watch: Ignoring invalid UTF-8")
+				if l.ShouldDebug("fs") {
+					l.Debugln(f.Type(), f.URI(), "Watch: Ignoring invalid UTF-8")
+				}
 				continue
 			}
 
@@ -100,30 +106,42 @@ func (f *BasicFilesystem) watchLoop(ctx context.Context, name string, roots []st
 			if err != nil {
 				select {
 				case errChan <- err:
-					l.Debugln(f.Type(), f.URI(), "Watch: Sending error", err)
+					if l.ShouldDebug("fs") {
+						l.Debugln(f.Type(), f.URI(), "Watch: Sending error", err)
+					}
 				case <-ctx.Done():
 				}
 				notify.Stop(backendChan)
-				l.Debugln(f.Type(), f.URI(), "Watch: Stopped due to", err)
+				if l.ShouldDebug("fs") {
+					l.Debugln(f.Type(), f.URI(), "Watch: Stopped due to", err)
+				}
 				return
 			}
 
 			if ignore.Match(relPath).IsIgnored() {
-				l.Debugln(f.Type(), f.URI(), "Watch: Ignoring", relPath)
+				if l.ShouldDebug("fs") {
+					l.Debugln(f.Type(), f.URI(), "Watch: Ignoring", relPath)
+				}
 				continue
 			}
 			evType := f.eventType(ev.Event())
 			select {
 			case outChan <- Event{Name: relPath, Type: evType}:
-				l.Debugln(f.Type(), f.URI(), "Watch: Sending", relPath, evType)
+				if l.ShouldDebug("fs") {
+					l.Debugln(f.Type(), f.URI(), "Watch: Sending", relPath, evType)
+				}
 			case <-ctx.Done():
 				notify.Stop(backendChan)
-				l.Debugln(f.Type(), f.URI(), "Watch: Stopped")
+				if l.ShouldDebug("fs") {
+					l.Debugln(f.Type(), f.URI(), "Watch: Stopped")
+				}
 				return
 			}
 		case <-ctx.Done():
 			notify.Stop(backendChan)
-			l.Debugln(f.Type(), f.URI(), "Watch: Stopped")
+			if l.ShouldDebug("fs") {
+				l.Debugln(f.Type(), f.URI(), "Watch: Stopped")
+			}
 			return
 		}
 	}

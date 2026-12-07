@@ -939,20 +939,26 @@ func slashify(s string) string {
 	// file names we should deal with are those that come from our base32
 	// encoding.
 
-	comps := make([]string, 0, len(s)/maxPathComponent+3)
-	comps = append(comps, s[:1]+encryptedDirExtension)
-	s = s[1:]
-	comps = append(comps, s[:2])
-	s = s[2:]
+	// One Grow covers the whole result: the input, the extension and
+	// one slash per component (at most len(s)/maxPathComponent + 2).
+	var b strings.Builder
+	b.Grow(len(s) + len(encryptedDirExtension) + len(s)/maxPathComponent + 2)
+	b.WriteString(s[:1])
+	b.WriteString(encryptedDirExtension)
+	b.WriteByte('/')
+	b.WriteString(s[1:3])
+	s = s[3:]
 
 	for len(s) > maxPathComponent {
-		comps = append(comps, s[:maxPathComponent])
+		b.WriteByte('/')
+		b.WriteString(s[:maxPathComponent])
 		s = s[maxPathComponent:]
 	}
 	if len(s) > 0 {
-		comps = append(comps, s)
+		b.WriteByte('/')
+		b.WriteString(s)
 	}
-	return strings.Join(comps, "/")
+	return b.String()
 }
 
 // deslashify removes slashes and encrypted file extensions from the string.
@@ -961,8 +967,17 @@ func deslashify(s string) (string, error) {
 	if s == "" || !strings.HasPrefix(s[1:], encryptedDirExtension) {
 		return "", fmt.Errorf("invalid encrypted path: %q", s)
 	}
-	s = s[:1] + s[1+len(encryptedDirExtension):]
-	return strings.ReplaceAll(s, "/", ""), nil
+	// One Grow covers the whole result: the input minus the extension
+	// (slashes only shrink it further).
+	var b strings.Builder
+	b.Grow(len(s) - len(encryptedDirExtension))
+	b.WriteByte(s[0])
+	for i := 1 + len(encryptedDirExtension); i < len(s); i++ {
+		if s[i] != '/' {
+			b.WriteByte(s[i])
+		}
+	}
+	return b.String(), nil
 }
 
 type rawResponse struct {

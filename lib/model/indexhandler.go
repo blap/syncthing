@@ -30,6 +30,11 @@ type indexHandler struct {
 	folderIsReceiveEncrypted bool
 	evLogger                 events.Logger
 
+	// deviceStr is conn.DeviceID().String(), cached at construction:
+	// the device ID is fixed per handler and receive logs it in the
+	// RemoteIndexUpdated event once per received Index batch.
+	deviceStr string
+
 	// We track the latest / highest sequence number in two ways for two
 	// different reasons. Initially they are the same -- the highest seen
 	// sequence number reported by the other side (or zero).
@@ -133,6 +138,7 @@ func newIndexHandler(conn protocol.Connection, downloads *deviceDownloadState, f
 		downloads:                downloads,
 		folder:                   folder.ID,
 		folderIsReceiveEncrypted: folder.Type == config.FolderTypeReceiveEncrypted,
+		deviceStr:                conn.DeviceID().String(),
 		localPrevSequence:        startSequence,
 		sentPrevSequence:         startSequence,
 		evLogger:                 evLogger,
@@ -464,7 +470,7 @@ func (s *indexHandler) receive(fs []protocol.FileInfo, update bool, op string, p
 	}
 
 	s.evLogger.Log(events.RemoteIndexUpdated, map[string]any{
-		"device":   deviceID.String(),
+		"device":   s.deviceStr,
 		"folder":   s.folder,
 		"items":    len(fs),
 		"sequence": seq,

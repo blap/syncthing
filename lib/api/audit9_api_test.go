@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"sort"
 	"strings"
 	"testing"
@@ -129,8 +130,8 @@ func TestGetSystemStatusKeysAnnOff(t *testing.T) {
 	if res["urVersionMax"] != float64(3) {
 		t.Errorf("urVersionMax = %v, want 3", res["urVersionMax"])
 	}
-	if res["pathSeparator"] != "/" {
-		t.Errorf("pathSeparator = %v, want /", res["pathSeparator"])
+	if res["pathSeparator"] != string(filepath.Separator) {
+		t.Errorf("pathSeparator = %v, want %v", res["pathSeparator"], string(filepath.Separator))
 	}
 	if res["myID"] == "" {
 		t.Error("myID empty")

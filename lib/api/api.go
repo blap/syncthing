@@ -35,6 +35,7 @@ import (
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/calmh/incontainer"
 	"github.com/julienschmidt/httprouter"
@@ -851,8 +852,18 @@ func (*service) postSystemDebug(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	// Only packages that registered a description — the exact set
+	// GET /rest/system/debug returns — may have their level changed.
+	// Unknown keys would otherwise grow the level map without bound
+	// (and spam one INFO line per key) while staying invisible in the
+	// GET response. Ressalva: a package that registers lazily after
+	// a POST has its level dropped until the next POST; that is narrow
+	// and loses nothing permanently.
+	pkgs := slogutil.PackageDescrs()
 	for pkg, level := range levelRequest {
-		slogutil.SetPackageLevel(pkg, level)
+		if _, ok := pkgs[pkg]; ok {
+			slogutil.SetPackageLevel(pkg, level)
+		}
 	}
 }
 
@@ -2189,18 +2200,18 @@ func (f jsonFileInfo) MarshalJSON() ([]byte, error) {
 	// to json.Marshal(fileIntfJSON{...}); see TestJsonFileInfoGolden.
 	//
 	// Two fields need care:
-	// - Name is the only free-form string and must go through
-	//   json.Marshal: encoding/json escapes <, > and & (and U+2028/29)
-	//   and renders control characters as \u00xx, which
-	//   strconv.AppendQuote does not.
+	// - Name is the only free-form string: it is escaped inline below,
+	//   reproducing encoding/json with SetEscapeHTML (the default for
+	//   json.Marshal): <, > and & as \u003c/\u003e/\u0026, \n \r \t
+	//   as-is, other controls as \u00xx, U+2028/29 as \u2028/\u2029,
+	//   and each invalid UTF-8 byte as \ufffd (one per byte, via
+	//   utf8.DecodeRuneInString). strconv.AppendQuote does none of
+	//   that, so the loop is written out by hand; see
+	//   TestAudit10MarshalJSONNameEquivalence.
 	// - Modified is a time.Time: AppendFormat(RFC3339Nano) is only
 	//   valid for years in [0, 9999]; outside that range preserve the
 	//   error time.Time.MarshalJSON returns instead of emitting
 	//   invalid JSON.
-	name, err := json.Marshal(pf.Name)
-	if err != nil {
-		return nil, err
-	}
 	// The platform is usually empty (syncOwnership/syncXattrs off):
 	// append the literal rendering of PlatformData{} directly instead
 	// of marshaling it (byte-identical, see TestJsonFileInfoGolden).
@@ -2227,9 +2238,54 @@ func (f jsonFileInfo) MarshalJSON() ([]byte, error) {
 	if platform == nil {
 		platformLen = len(`{"Unix":null,"Windows":null,"Linux":null,"Darwin":null,"FreeBSD":null,"NetBSD":null}`)
 	}
-	buf := make([]byte, 0, 400+len(name)+platformLen+32*len(pf.Version.Counters))
+	buf := make([]byte, 0, 400+len(pf.Name)+16+platformLen+32*len(pf.Version.Counters))
 	buf = append(buf, `{"name":`...)
-	buf = append(buf, name...)
+	buf = append(buf, '"')
+	for i := 0; i < len(pf.Name); {
+		c := pf.Name[i]
+		if c < utf8.RuneSelf {
+			i++
+			switch c {
+			case '"', '\\':
+				buf = append(buf, '\\', c)
+			case '\n':
+				buf = append(buf, '\\', 'n')
+			case '\r':
+				buf = append(buf, '\\', 'r')
+			case '\t':
+				buf = append(buf, '\\', 't')
+			case '<':
+				buf = append(buf, `\u003c`...)
+			case '>':
+				buf = append(buf, `\u003e`...)
+			case '&':
+				buf = append(buf, `\u0026`...)
+			default:
+				if c < 0x20 {
+					buf = append(buf, `\u00`...)
+					buf = append(buf, "0123456789abcdef"[c>>4], "0123456789abcdef"[c&0xf])
+				} else {
+					buf = append(buf, c)
+				}
+			}
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(pf.Name[i:])
+		if r == utf8.RuneError && size == 1 {
+			buf = append(buf, `\ufffd`...)
+			i++
+			continue
+		}
+		if r == '\u2028' {
+			buf = append(buf, `\u2028`...)
+		} else if r == '\u2029' {
+			buf = append(buf, `\u2029`...)
+		} else {
+			buf = append(buf, pf.Name[i:i+size]...)
+		}
+		i += size
+	}
+	buf = append(buf, '"')
 	// The type is a FILE_INFO_TYPE_* enum name (letters, digits and
 	// underscores only), so AppendQuote renders it exactly like
 	// encoding/json would.

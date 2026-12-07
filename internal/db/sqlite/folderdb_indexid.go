@@ -150,9 +150,18 @@ func (s *folderDB) RemoteSequences() (map[protocol.DeviceID]int64, error) {
 		if err := rows.Scan(&device, &seq); err != nil {
 			return nil, wrap(err)
 		}
-		dev, err := protocol.DeviceIDFromString(device)
-		if err != nil {
-			return nil, wrap(err, "device ID")
+		// DeviceIDFromString is pure, so the parse is memoized
+		// in folderDB with no invalidation.
+		var dev protocol.DeviceID
+		if cached, ok := s.deviceIDCache.Load(device); ok {
+			dev = cached.(protocol.DeviceID)
+		} else {
+			d, err := protocol.DeviceIDFromString(device)
+			if err != nil {
+				return nil, wrap(err, "device ID")
+			}
+			s.deviceIDCache.Store(device, d)
+			dev = d
 		}
 		res[dev] = seq
 	}

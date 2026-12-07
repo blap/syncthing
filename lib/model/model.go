@@ -762,7 +762,15 @@ func (m *model) ConnectionStats() map[string]any {
 			}
 		}
 
-		conns[device.String()] = cs
+		// Look up the cached DeviceID.String(), warmed by
+		// ClusterConfig; fall back to computing it for devices that
+		// never connected (cold cache), without taking the write
+		// lock here.
+		deviceStr, ok := m.deviceIDStrings[device]
+		if !ok {
+			deviceStr = device.String()
+		}
+		conns[deviceStr] = cs
 	}
 
 	res["connections"] = conns
@@ -1242,6 +1250,23 @@ func (m *model) ClusterConfig(conn protocol.Connection, cm *protocol.ClusterConf
 	// temporary indexes, subscribe the connection.
 
 	l.Debugf("Handling ClusterConfig from %v at %s", deviceID.Short(), conn)
+
+	// Warm the cached DeviceID.String() for this device, so
+	// ConnectionStats (which runs on every GUI poll) can look it up
+	// instead of recomputing it (320 B/5 allocs per device per poll).
+	// ClusterConfig runs once per connection and does not hold m.mut
+	// on entry; concurrent first stores of the same value are benign,
+	// as in DownloadProgress.
+	m.mut.RLock()
+	_, ok := m.deviceIDStrings[deviceID]
+	m.mut.RUnlock()
+	if !ok {
+		deviceStr := deviceID.String()
+		m.mut.Lock()
+		m.deviceIDStrings[deviceID] = deviceStr
+		m.mut.Unlock()
+	}
+
 	indexHandlerRegistry := m.ensureIndexHandler(conn)
 
 	deviceCfg, ok := m.cfg.Device(deviceID)

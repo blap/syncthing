@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"log/slog"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -69,6 +70,13 @@ func (s *folderDB) Update(device protocol.DeviceID, fs []protocol.FileInfo, opti
 	defer tx.Rollback() //nolint:errcheck
 	txp := &txPreparedStmts{Tx: tx}
 
+	// Seed the reusable argument buffers for the batched inserts
+	// from the previous call; they are returned to folderDB at
+	// the end of Update.
+	txp.insertFilesArgs = s.updInsertFilesArgs
+	txp.insertFileInfoArgs = s.updInsertFileInfoArgs
+	txp.insertBlockListArgs = s.updInsertBlockListArgs
+
 	// Resolve all file names and versions with two batched upserts, instead
 	// of one Get per file per table. Names and versions repeat heavily
 	// across files, so only the distinct values are inserted and the
@@ -76,21 +84,47 @@ func (s *folderDB) Update(device protocol.DeviceID, fs []protocol.FileInfo, opti
 	// transaction as the rest of the update, so a later failure rolls the
 	// inserts back too. Duplicate names or versions in one batch map to
 	// the same index.
-	nameIdxs := make(map[string]int64, len(fs))
-	versionIdxs := make(map[string]int64, len(fs))
+	//
+	// The dedup maps and the version-strings slice are reused from
+	// the previous call; each is fully repopulated below before it
+	// is read.
+	nameIdxs := s.updNameIdxs
+	if nameIdxs == nil {
+		nameIdxs = make(map[string]int64, len(fs))
+	}
+	clear(nameIdxs)
+	versionIdxs := s.updVersionIdxs
+	if versionIdxs == nil {
+		versionIdxs = make(map[string]int64, len(fs))
+	}
+	clear(versionIdxs)
 	// versionStrs holds each file's Version.String(), computed once in
 	// the dedup loop below and reused for the lookup in the main loop,
 	// instead of formatting the vector twice per file. The index i is
 	// the same fs in both loops, so the alignment holds.
-	versionStrs := make([]string, len(fs))
+	versionStrs := s.updVersionStrs
+	if cap(versionStrs) < len(fs) {
+		versionStrs = make([]string, len(fs))
+	} else {
+		versionStrs = versionStrs[:len(fs)]
+	}
 	if len(fs) > 0 {
-		names := make(map[string]struct{}, len(fs))
-		versions := make(map[string]struct{}, len(fs))
+		names := s.updNames
+		if names == nil {
+			names = make(map[string]struct{}, len(fs))
+		}
+		clear(names)
+		versions := s.updVersions
+		if versions == nil {
+			versions = make(map[string]struct{}, len(fs))
+		}
+		clear(versions)
 		for i, f := range fs {
 			names[osutil.NormalizedFilename(f.Name)] = struct{}{}
 			versionStrs[i] = f.Version.String()
 			versions[versionStrs[i]] = struct{}{}
 		}
+		batchArgs := s.updBatchArgs
 		for _, batch := range []struct {
 			table  string
 			column string
@@ -102,7 +136,10 @@ func (s *folderDB) Update(device protocol.DeviceID, fs []protocol.FileInfo, opti
 		} {
 			var sb strings.Builder
 			sb.WriteString("INSERT INTO " + batch.table + "(" + batch.column + ") VALUES ")
-			args := make([]any, 0, len(batch.values))
+			args := batchArgs[:0]
+			if cap(args) < len(batch.values) {
+				args = make([]any, 0, len(batch.values))
+			}
 			first := true
 			for v := range batch.values {
 				if !first {
@@ -112,6 +149,7 @@ func (s *folderDB) Update(device protocol.DeviceID, fs []protocol.FileInfo, opti
 				sb.WriteString("(?)")
 				args = append(args, v)
 			}
+			batchArgs = args
 			sb.WriteString(" ON CONFLICT(" + batch.column + ") DO UPDATE SET " + batch.column + " = excluded." + batch.column + " RETURNING " + batch.column + ", idx")
 			//nolint:sqlclosecheck
 			stmt, err := txp.Preparex(sb.String())
@@ -137,6 +175,10 @@ func (s *folderDB) Update(device protocol.DeviceID, fs []protocol.FileInfo, opti
 			}
 			rows.Close()
 		}
+		// Return the dedup containers for the next call.
+		s.updNames = names
+		s.updVersions = versions
+		s.updBatchArgs = batchArgs
 	}
 
 	// Reject a remote sequence that the database already attributes to
@@ -157,7 +199,11 @@ func (s *folderDB) Update(device protocol.DeviceID, fs []protocol.FileInfo, opti
 	// first file's row, as the flushes run INSERT OR REPLACE
 	// independently and the loop guard only sees consecutive files.
 	if device != protocol.LocalDeviceID && len(fs) > 0 {
-		seqNames := make(map[int64]string, len(fs))
+		seqNames := s.updSeqNames
+		if seqNames == nil {
+			seqNames = make(map[int64]string, len(fs))
+		}
+		clear(seqNames)
 		for _, f := range fs {
 			name := osutil.NormalizedFilename(f.Name)
 			if prev, ok := seqNames[f.Sequence]; ok && prev != name {
@@ -165,31 +211,38 @@ func (s *folderDB) Update(device protocol.DeviceID, fs []protocol.FileInfo, opti
 			}
 			seqNames[f.Sequence] = name
 		}
-		seqs := make([]int64, 0, len(seqNames))
+		seqs := s.updSeqs[:0]
+		if cap(seqs) < len(seqNames) {
+			seqs = make([]int64, 0, len(seqNames))
+		}
 		for seq := range seqNames {
 			seqs = append(seqs, seq)
 		}
+		// The check query is constant, so txp.Preparex prepares it
+		// once per transaction and reuses it for every chunk; the
+		// sequences go in as a JSON array via json_each instead of
+		// one "?" per sequence, which avoids rebuilding the query
+		// string and the argument list per chunk. The JSON buffer
+		// is reused from the previous call.
 		const remoteSeqCheckChunk = 900
+		//nolint:sqlclosecheck
+		chkStmt, err := txp.Preparex(`SELECT remote_sequence, name_idx FROM files WHERE device_idx = ? AND remote_sequence IN (SELECT value FROM json_each(?))`)
+		if err != nil {
+			return wrap(err, "prepare check remote sequences")
+		}
 		for start := 0; start < len(seqs); start += remoteSeqCheckChunk {
 			end := min(start+remoteSeqCheckChunk, len(seqs))
-			var sb strings.Builder
-			sb.WriteString("SELECT remote_sequence, name_idx FROM files WHERE device_idx = ? AND remote_sequence IN (")
-			args := make([]any, 0, end-start+1)
-			args = append(args, deviceIdx)
+			js := s.updRemoteSeqJSON[:0]
+			js = append(js, '[')
 			for i := start; i < end; i++ {
 				if i > start {
-					sb.WriteString(", ")
+					js = append(js, ',')
 				}
-				sb.WriteString("?")
-				args = append(args, seqs[i])
+				js = strconv.AppendInt(js, seqs[i], 10)
 			}
-			sb.WriteString(")")
-			//nolint:sqlclosecheck
-			chkStmt, err := txp.Preparex(sb.String())
-			if err != nil {
-				return wrap(err, "prepare check remote sequences")
-			}
-			rows, err := chkStmt.Queryx(args...)
+			js = append(js, ']')
+			s.updRemoteSeqJSON = js
+			rows, err := chkStmt.Queryx(deviceIdx, js)
 			if err != nil {
 				return wrap(err, "check remote sequences")
 			}
@@ -210,6 +263,9 @@ func (s *folderDB) Update(device protocol.DeviceID, fs []protocol.FileInfo, opti
 			}
 			rows.Close()
 		}
+		// Return the precheck containers for the next call.
+		s.updSeqNames = seqNames
+		s.updSeqs = seqs
 	}
 
 	// Fileinfo, blocklist and block rows are inserted in multi-row
@@ -242,30 +298,57 @@ func (s *folderDB) Update(device protocol.DeviceID, fs []protocol.FileInfo, opti
 	// marshal expects) plus the files columns that cannot be
 	// derived from it at flush time; the remote sequence is
 	// f.Sequence for remote files, nil for local ones.
+	// The batch rows, the seen set and the blocks argument buffer
+	// are reused from the previous call; each is fully repopulated
+	// (or cleared) before it is read.
 	const updateBatchRows = 100
-	pendingFiles := make([]struct {
-		f          protocol.FileInfo
-		nameIdx    int64
-		versionIdx int64
-		numBlocks  int
-	}, 0, updateBatchRows)
-	fiRows := make([]struct {
-		seq int64
-		buf []byte
-	}, 0, updateBatchRows)
-	blRows := make([]struct {
-		hash []byte
-		buf  []byte
-	}, 0, updateBatchRows)
-	blkRows := make([]struct {
-		hash     []byte
-		listHash []byte
-		idx      int
-		offset   int64
-		size     int
-	}, 0, updateBatchRows)
-	seen := make(map[string]struct{}, len(fs))
-	blkArgs := make([]any, 0, updateBatchRows*5)
+	pendingFiles := s.updPendingFiles
+	if cap(pendingFiles) < updateBatchRows {
+		pendingFiles = make([]struct {
+			f          protocol.FileInfo
+			nameIdx    int64
+			versionIdx int64
+			numBlocks  int
+		}, 0, updateBatchRows)
+	}
+	pendingFiles = pendingFiles[:0]
+	fiRows := s.updFiRows
+	if cap(fiRows) < updateBatchRows {
+		fiRows = make([]struct {
+			seq int64
+			buf []byte
+		}, 0, updateBatchRows)
+	}
+	fiRows = fiRows[:0]
+	blRows := s.updBlRows
+	if cap(blRows) < updateBatchRows {
+		blRows = make([]struct {
+			hash []byte
+			buf  []byte
+		}, 0, updateBatchRows)
+	}
+	blRows = blRows[:0]
+	blkRows := s.updBlkRows
+	if cap(blkRows) < updateBatchRows {
+		blkRows = make([]struct {
+			hash     []byte
+			listHash []byte
+			idx      int
+			offset   int64
+			size     int
+		}, 0, updateBatchRows)
+	}
+	blkRows = blkRows[:0]
+	seen := s.updSeen
+	if seen == nil {
+		seen = make(map[string]struct{}, len(fs))
+	}
+	clear(seen)
+	blkArgs := s.updBlkArgs
+	if cap(blkArgs) < updateBatchRows*5 {
+		blkArgs = make([]any, 0, updateBatchRows*5)
+	}
+	blkArgs = blkArgs[:0]
 	flush := func() error {
 		if len(pendingFiles) > 0 {
 			n := len(pendingFiles)
@@ -313,8 +396,15 @@ func (s *folderDB) Update(device protocol.DeviceID, fs []protocol.FileInfo, opti
 			// The RETURNING order is not relied on: name_idx
 			// values are distinct within a pending batch (the
 			// seen guard flushes on a repeated name), so the map
-			// below is unambiguous.
-			seqByNameIdx := make(map[int64]int64, n)
+			// below is unambiguous. The map is reused from the
+			// previous flush; it is fully repopulated below
+			// before it is read.
+			seqByNameIdx := s.updSeqByNameIdx
+			if seqByNameIdx == nil {
+				seqByNameIdx = make(map[int64]int64, n)
+				s.updSeqByNameIdx = seqByNameIdx
+			}
+			clear(seqByNameIdx)
 			for rows.Next() {
 				var seq, nameIdx int64
 				if err := rows.Scan(&seq, &nameIdx); err != nil {
@@ -578,6 +668,22 @@ func (s *folderDB) Update(device protocol.DeviceID, fs []protocol.FileInfo, opti
 	if err := flush(); err != nil {
 		return err
 	}
+
+	// Return the scratch buffers to folderDB for the next call.
+	// (On an error return above the fields keep the previous
+	// call's buffers, which are still valid.)
+	s.updNameIdxs = nameIdxs
+	s.updVersionIdxs = versionIdxs
+	s.updVersionStrs = versionStrs
+	s.updPendingFiles = pendingFiles
+	s.updFiRows = fiRows
+	s.updBlRows = blRows
+	s.updBlkRows = blkRows
+	s.updSeen = seen
+	s.updBlkArgs = blkArgs
+	s.updInsertFilesArgs = txp.insertFilesArgs
+	s.updInsertFileInfoArgs = txp.insertFileInfoArgs
+	s.updInsertBlockListArgs = txp.insertBlockListArgs
 
 	if err := tx.Commit(); err != nil {
 		return wrap(err)

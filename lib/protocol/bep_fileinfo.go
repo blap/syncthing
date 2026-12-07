@@ -339,8 +339,32 @@ func (f *FileInfo) WinsConflict(other FileInfo) bool {
 }
 
 func (f *FileInfo) LogAttr() slog.Attr {
-	attrs := []any{slog.String("name", f.Name)}
+	attrs := make([]any, 0, 5)
+	attrs = append(attrs, slog.String("name", f.Name))
 	var kind string
+	// Manual octal formatting, identical to fmt.Sprintf("0%03o",
+	// f.Permissions): a leading "0" followed by at least three octal
+	// digits, zero-padded, growing past three digits for permission
+	// values above 0777 (setuid/setgid/sticky). Only computed when
+	// the permissions attribute is actually logged.
+	var permStr string
+	if (f.Type == FileInfoTypeFile && !f.Deleted) || f.Type == FileInfoTypeDirectory {
+		perm := f.Permissions
+		var pbuf [12]byte // "0" + up to 11 octal digits of a uint32
+		i := len(pbuf)
+		for perm > 0 {
+			i--
+			pbuf[i] = byte('0' + perm&7)
+			perm >>= 3
+		}
+		for len(pbuf)-i < 3 {
+			i--
+			pbuf[i] = '0'
+		}
+		i--
+		pbuf[i] = '0'
+		permStr = string(pbuf[i:])
+	}
 	switch f.Type {
 	case FileInfoTypeFile:
 		kind = "file"
@@ -348,14 +372,14 @@ func (f *FileInfo) LogAttr() slog.Attr {
 			attrs = append(
 				attrs,
 				slog.Any("modified", f.ModTime()),
-				slog.String("permissions", fmt.Sprintf("0%03o", f.Permissions)),
+				slog.String("permissions", permStr),
 				slog.Int64("size", f.Size),
 				slog.Int("blocksize", f.BlockSize()),
 			)
 		}
 	case FileInfoTypeDirectory:
 		kind = "dir"
-		attrs = append(attrs, slog.String("permissions", fmt.Sprintf("0%03o", f.Permissions)))
+		attrs = append(attrs, slog.String("permissions", permStr))
 	case FileInfoTypeSymlink:
 		kind = "symlink"
 		attrs = append(attrs, slog.String("target", string(f.SymlinkTarget)))

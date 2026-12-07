@@ -10,6 +10,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"sync"
 	"time"
 
 	"github.com/syncthing/syncthing/lib/protocol"
@@ -22,6 +23,61 @@ type folderDB struct {
 
 	localDeviceIdx  int64
 	deleteRetention time.Duration
+
+	// Update scratch buffers, reused between calls. Update holds
+	// updateLock for the whole call and is the only user of these
+	// fields, so no extra synchronization is needed; each
+	// container is fully repopulated before it is read. The
+	// buffers retain the capacity of the largest batch seen;
+	// updPendingFiles retains the FileInfos of the last batch
+	// (~30 KB per folderDB) until the next Update.
+	updNameIdxs      map[string]int64
+	updVersionIdxs   map[string]int64
+	updVersionStrs   []string
+	updNames         map[string]struct{}
+	updVersions      map[string]struct{}
+	updBatchArgs     []any
+	updSeqNames      map[int64]string
+	updSeqs          []int64
+	updRemoteSeqJSON []byte
+	updPendingFiles  []struct {
+		f          protocol.FileInfo
+		nameIdx    int64
+		versionIdx int64
+		numBlocks  int
+	}
+	updFiRows []struct {
+		seq int64
+		buf []byte
+	}
+	updBlRows []struct {
+		hash []byte
+		buf  []byte
+	}
+	updBlkRows []struct {
+		hash     []byte
+		listHash []byte
+		idx      int
+		offset   int64
+		size     int
+	}
+	updSeen         map[string]struct{}
+	updBlkArgs      []any
+	updSeqByNameIdx map[int64]int64
+	// updInsertFilesArgs, updInsertFileInfoArgs and
+	// updInsertBlockListArgs seed the reusable argument buffers in
+	// txPreparedStmts for the batched inserts in Update. (The
+	// fourth buffer, insertBlocksArgs, is only used by
+	// insertBlocksBatch for PopulateBlockIndex, not by Update.)
+	updInsertFilesArgs     []any
+	updInsertFileInfoArgs  []any
+	updInsertBlockListArgs []any
+
+	// deviceIDCache memoizes protocol.DeviceIDFromString, a pure
+	// function: the same string always maps to the same DeviceID,
+	// so no invalidation is needed. The getters that use it run
+	// without updateLock, hence sync.Map.
+	deviceIDCache sync.Map
 }
 
 func openFolderDB(folder, path string, deleteRetention time.Duration) (*folderDB, error) {

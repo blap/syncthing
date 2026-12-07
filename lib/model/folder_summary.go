@@ -51,6 +51,11 @@ type folderSummaryService struct {
 	// Only touched by sendSummary, which runs on the single
 	// calculateSummaries goroutine.
 	summaryGauges map[string][15]prometheus.Gauge
+
+	// Cached DeviceID.String() per remote device, for the
+	// FolderCompletion event payloads. Only touched by sendSummary,
+	// which runs on the single calculateSummaries goroutine.
+	deviceIDStrings map[protocol.DeviceID]string
 }
 
 func NewFolderSummaryService(cfg config.Wrapper, m Model, id protocol.DeviceID, evLogger events.Logger) FolderSummaryService {
@@ -441,7 +446,19 @@ func (c *folderSummaryService) sendSummary(ctx context.Context, folder string) {
 		}
 		ev := comp.Map()
 		ev["folder"] = folder
-		ev["device"] = devCfg.DeviceID.String()
+		// Cache DeviceID.String(): sendSummary runs once per summary
+		// tick per (folder, device), and String() costs 320 B/5
+		// allocs. Only touched on the single calculateSummaries
+		// goroutine, like summaryGauges above.
+		deviceStr, ok := c.deviceIDStrings[devCfg.DeviceID]
+		if !ok {
+			deviceStr = devCfg.DeviceID.String()
+			if c.deviceIDStrings == nil {
+				c.deviceIDStrings = make(map[protocol.DeviceID]string)
+			}
+			c.deviceIDStrings[devCfg.DeviceID] = deviceStr
+		}
+		ev["device"] = deviceStr
 		c.evLogger.Log(events.FolderCompletion, ev)
 	}
 }

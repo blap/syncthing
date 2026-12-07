@@ -84,11 +84,18 @@ func (s *folderDB) GetGlobalAvailability(file string) ([]protocol.DeviceID, erro
 	}
 
 	devs := make([]protocol.DeviceID, 0, len(devStrs))
-	for _, s := range devStrs {
-		d, err := protocol.DeviceIDFromString(s)
+	for _, devStr := range devStrs {
+		// DeviceIDFromString is pure, so the parse is memoized
+		// in folderDB with no invalidation.
+		if cached, ok := s.deviceIDCache.Load(devStr); ok {
+			devs = append(devs, cached.(protocol.DeviceID))
+			continue
+		}
+		d, err := protocol.DeviceIDFromString(devStr)
 		if err != nil {
 			return nil, wrap(err)
 		}
+		s.deviceIDCache.Store(devStr, d)
 		devs = append(devs, d)
 	}
 

@@ -315,11 +315,19 @@ func (s *folderDB) ListDevicesForFolder() ([]protocol.DeviceID, error) {
 	}
 
 	devs := make([]protocol.DeviceID, len(res))
-	for i, s := range res {
-		devs[i], err = protocol.DeviceIDFromString(s)
+	for i, devStr := range res {
+		// DeviceIDFromString is pure, so the parse is memoized
+		// in folderDB with no invalidation.
+		if cached, ok := s.deviceIDCache.Load(devStr); ok {
+			devs[i] = cached.(protocol.DeviceID)
+			continue
+		}
+		d, err := protocol.DeviceIDFromString(devStr)
 		if err != nil {
 			return nil, wrap(err)
 		}
+		s.deviceIDCache.Store(devStr, d)
+		devs[i] = d
 	}
 	return devs, nil
 }

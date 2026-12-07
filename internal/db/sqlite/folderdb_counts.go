@@ -145,7 +145,6 @@ func (s *folderDB) needSizeLocal() (db.Counts, error) {
 }
 
 func (s *folderDB) needSizeRemote(device protocol.DeviceID) (db.Counts, error) {
-	var res []countsRow
 	// See neededGlobalFilesRemote for commentary as that is the same query without summing.
 	// The remote file is probed by device_idx directly (an int),
 	// looked up once here from the devices table, instead of joining
@@ -160,7 +159,11 @@ func (s *folderDB) needSizeRemote(device protocol.DeviceID) (db.Counts, error) {
 	`).Get(&deviceIdx, device.String()); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return db.Counts{}, wrap(err)
 	}
-	if err := s.stmt(`
+	// Scan the rows manually instead of Select: the reflection
+	// costs a few bytes per call here. Keep the SELECT and the
+	// Scan in sync: the Scan arguments are in exactly the SELECT
+	// column order below (type, count, size, local_flags, deleted).
+	rows, err := s.stmt(`
 		SELECT g.type, count(*) as count, sum(g.size) as size, g.local_flags, g.deleted FROM files g
 		WHERE g.local_flags & {{.FlagLocalGlobal}} != 0 AND g.local_flags & {{.LocalInvalidFlags}} = 0 AND (
 			(NOT g.deleted AND NOT EXISTS (
@@ -172,8 +175,20 @@ func (s *folderDB) needSizeRemote(device protocol.DeviceID) (db.Counts, error) {
 			))
 		)
 		GROUP BY g.type, g.local_flags, g.deleted
-	`).Select(&res, deviceIdx,
-		deviceIdx); err != nil {
+	`).Queryx(deviceIdx, deviceIdx)
+	if err != nil {
+		return db.Counts{}, wrap(err)
+	}
+	defer rows.Close()
+	var res []countsRow
+	for rows.Next() {
+		var r countsRow
+		if err := rows.Scan(&r.Type, &r.Count, &r.Size, &r.LocalFlags, &r.Deleted); err != nil {
+			return db.Counts{}, wrap(err)
+		}
+		res = append(res, r)
+	}
+	if err := rows.Err(); err != nil {
 		return db.Counts{}, wrap(err)
 	}
 

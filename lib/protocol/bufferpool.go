@@ -59,6 +59,10 @@ func (p *bufferPool) Get(size int) []byte {
 			// the box must never alias a live buffer.
 			bs := *box
 			p.smallBoxes.Put(box)
+			// Clear, as in the bucket path below (upstream fix
+			// in 604b5e16): a reused buffer must not leak stale
+			// bytes to the caller.
+			clear(bs[:cap(bs)])
 			return bs[:size]
 		}
 		p.misses.Add(1)
@@ -77,6 +81,10 @@ func (p *bufferPool) Get(size int) []byte {
 			// the box must never alias a live buffer.
 			bs := *box
 			p.boxes.Put(box)
+			// Clear the pooled buffer before handing it out:
+			// a reused buffer must not leak stale bytes to the
+			// caller (upstream fix in 604b5e16).
+			clear(bs[:cap(bs)])
 			return bs[:size]
 		}
 	}

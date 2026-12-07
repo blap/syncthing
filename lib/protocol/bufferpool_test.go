@@ -98,9 +98,11 @@ func TestBufferPoolBoxRecycling(t *testing.T) {
 	if len(bs2) != MinBlockSize || &bs2[0] != &bs[0] {
 		t.Fatalf("round-tripped buffer differs: len %d, same backing array: %v", len(bs2), &bs2[0] == &bs[0])
 	}
+	// Get clears a recycled buffer (upstream fix in 604b5e16):
+	// the backing array is reused, but the stale contents are not.
 	for i := range bs2 {
-		if bs2[i] != 0xAB {
-			t.Fatalf("round-tripped buffer contents changed at %d", i)
+		if bs2[i] != 0 {
+			t.Fatalf("round-tripped buffer was not cleared at %d", i)
 		}
 	}
 
@@ -132,8 +134,10 @@ func TestBufferPoolBoxRecycling(t *testing.T) {
 	if len(small) != MinBlockSize || cap(small) != 2*MinBlockSize {
 		t.Fatalf("live buffer header changed by another Put: len %d cap %d", len(small), cap(small))
 	}
+	// small was cleared on Get (upstream fix in 604b5e16); the
+	// Put above must not touch the live buffer's contents.
 	for i := range small {
-		if small[i] != 0xCD {
+		if small[i] != 0 {
 			t.Fatalf("live buffer contents changed at %d", i)
 		}
 	}

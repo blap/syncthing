@@ -1,0 +1,60 @@
+# Builds syncthing-windows-amd64 from the plus branch and publishes it to
+# GitHub Releases whenever a new tag is pushed (e.g. v2.2.0-plus.1).
+#
+# The build step mirrors the "Package for Windows" job in
+# build-syncthing.yaml (same Go/Zig versions, same goversioninfo, same
+# build.go invocation) but only for windows/amd64 and the syncthing binary.
+# The binary is unsigned: upstream signs with Azure Trusted Signing using
+# secrets this fork does not have, so Windows SmartScreen will warn.
+#
+# The version stamped into the binary and the zip name comes from the tag
+# itself (VERSION env = tag name), not from git describe: the fork has no
+# tags past v2.0.3, so describe would stamp the wrong version.
+name: Release plus Windows
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+env:
+  GO_VERSION: "~1.27.0"
+  TAGS: "sqlite_omit_load_extension sqlite_dbstat"
+  BUILD_USER: builder
+  BUILD_HOST: github.syncthing.net
+
+jobs:
+  release-windows-amd64:
+    name: Release syncthing-windows-amd64
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
+
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+
+      - name: Install dependencies
+        run: |
+          go install github.com/josephspurrier/goversioninfo/cmd/goversioninfo@v1.4.0
+
+      - name: Build syncthing-windows-amd64 zip
+        run: |
+          go run build.go -tags "${{ env.TAGS }}" -goos windows -goarch amd64 -cc "zig cc -target x86_64-windows" zip syncthing
+        env:
+          CGO_ENABLED: "1"
+          VERSION: ${{ github.ref_name }}
+
+      - name: Publish to Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${{ github.ref_name }}" --title "${{ github.ref_name }}" --notes "Syncthing plus ${{ github.ref_name }} — Windows amd64 build." syncthing-windows-amd64-*.zip

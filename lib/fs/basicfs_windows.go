@@ -10,6 +10,7 @@ package fs
 
 import (
 	"errors"
+	"fmt"
 	"math/bits"
 	"os"
 	"path/filepath"
@@ -92,7 +93,12 @@ func (f *BasicFilesystem) Lchown(name, uid, gid string) error {
 		return err
 	}
 
-	hdl, err := windows.Open(name, windows.O_WRONLY, 0)
+	hdl, err := windows.CreateFile(
+		windows.StringToUTF16Ptr(name),
+		windows.WRITE_OWNER,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE,
+		nil, windows.OPEN_EXISTING, 0, 0,
+	)
 	if err != nil {
 		return err
 	}
@@ -107,14 +113,16 @@ func (f *BasicFilesystem) Lchown(name, uid, gid string) error {
 	var ownerSID, groupSID *windows.SID
 	if uid != "" {
 		ownerSID, err = windows.StringToSid(uid)
-		if err == nil {
-			si |= windows.OWNER_SECURITY_INFORMATION
+		if err != nil {
+			return fmt.Errorf("invalid user sid: %q: %v", uid, err)
 		}
+		si |= windows.OWNER_SECURITY_INFORMATION
 	} else if gid != "" {
-		groupSID, err = windows.StringToSid(uid)
-		if err == nil {
-			si |= windows.GROUP_SECURITY_INFORMATION
+		groupSID, err = windows.StringToSid(gid)
+		if err != nil {
+			return fmt.Errorf("invalid group sid: %q: %v", gid, err)
 		}
+		si |= windows.GROUP_SECURITY_INFORMATION
 	} else {
 		return errors.New("neither uid nor gid specified")
 	}
@@ -149,16 +157,21 @@ func (f *BasicFilesystem) unrootedChecked(absPath string, roots []string) (strin
 		if lowerAbsPath+string(PathSeparator) == lowerRoot {
 			return ".", nil
 		}
-		if strings.HasPrefix(lowerAbsPath, lowerRoot) {
+		if lowerAbsPath == lowerRoot || IsParent(lowerAbsPath, lowerRoot) {
 			return rel(absPath, root), nil
 		}
 	}
 	return "", f.newErrWatchEventOutsideRoot(lowerAbsPath, roots)
 }
 
+// rel returns the relative part of path underneath prefix; the return value
+// is undefined if path is not underneath prefix.
 func rel(path, prefix string) string {
-	lowerRel := strings.TrimPrefix(strings.TrimPrefix(UnicodeLowercaseNormalized(path), UnicodeLowercaseNormalized(prefix)), string(PathSeparator))
-	return path[len(path)-len(lowerRel):]
+	sep := string(PathSeparator)
+	for range strings.SplitSeq(strings.TrimSuffix(prefix, sep), sep) {
+		_, path, _ = strings.Cut(path, sep)
+	}
+	return path
 }
 
 func (f *BasicFilesystem) resolveWin83(absPath string) string {
@@ -226,8 +239,7 @@ func getFinalPathName(in string) (string, error) {
 	for i := 0; i < 2; i++ {
 		buf := make([]uint16, bufSize)
 		var ret uint32
-		ret, err = windows.GetFinalPathNameByHandle(
-			h, &buf[0], bufSize, VOLUME_NAME_DOS)
+		ret, err = windows.GetFinalPathNameByHandle(h, &buf[0], bufSize, VOLUME_NAME_DOS)
 		// The returned value is the actual length of the norm path
 		// After Win 10 build 1607, MAX_PATH limitations have been removed
 		// so it is necessary to check newBufSize

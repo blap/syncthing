@@ -22,7 +22,7 @@ import (
 
 const (
 	// How long to consider cached dirnames valid
-	caseCacheTimeout   = time.Second
+	caseCacheTimeout   = time.Minute
 	caseCacheItemLimit = 4 << 10
 )
 

@@ -11,16 +11,25 @@
 # itself (VERSION env = tag name), not from git describe: the fork has no
 # tags past v2.0.3, so describe would stamp the wrong version.
 #
-# The publish step is create-or-upload: release-plus-windows.yaml triggers on
-# the same tag, so whichever job finishes first creates the release and the
-# other uploads its asset into it. Without this the second job would fail with
-# "release already exists".
+# When called from tag-plus.yaml the version arrives as the `version` input
+# instead: a tag pushed with the repository GITHUB_TOKEN does not start this
+# workflow, so the tag push trigger alone would never fire for it.
+#
+# The publish step is create-or-upload: tag-plus.yaml calls this workflow and
+# release-plus-windows.yaml with the same version, so whichever job finishes
+# first creates the release and the other uploads its asset into it. Without
+# this the second job would fail with "release already exists".
 name: Release plus Linux
 
 on:
   push:
     tags:
       - 'v*'
+  workflow_call:
+    inputs:
+      version:
+        required: true
+        type: string
 
 permissions:
   contents: write
@@ -35,6 +44,8 @@ jobs:
   release-linux-amd64:
     name: Release syncthing-linux-amd64
     runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ inputs.version || github.ref_name }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -53,10 +64,9 @@ jobs:
         env:
           CGO_ENABLED: "1"
           EXTRA_LDFLAGS: "-linkmode=external -extldflags=-static"
-          VERSION: ${{ github.ref_name }}
 
       - name: Publish to Releases
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "${{ github.ref_name }}" --title "${{ github.ref_name }}" --notes "Syncthing plus ${{ github.ref_name }} — Linux amd64 build." syncthing-linux-amd64-*.tar.gz || gh release upload "${{ github.ref_name }}" syncthing-linux-amd64-*.tar.gz
+          gh release create "$VERSION" --title "$VERSION" --notes "Syncthing plus $VERSION — Linux amd64 build." syncthing-linux-amd64-*.tar.gz || gh release upload "$VERSION" syncthing-linux-amd64-*.tar.gz

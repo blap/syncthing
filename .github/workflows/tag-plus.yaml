@@ -1,0 +1,75 @@
+# Tags every push to the plus branch with the next plus release version, then
+# builds and publishes the Windows and Linux artifacts for it.
+#
+# The version comes from script/next-plus-version.go: the -plus.N suffix counts
+# up while the upstream base version is unchanged, and restarts at 1 once a
+# newer upstream release is tagged (v2.2.0-plus.1, v2.2.0-plus.2, ...).
+#
+# The two release workflows are called with workflow_call rather than left to
+# their own tag push trigger: events created with the repository GITHUB_TOKEN
+# do not start workflow runs, so the tag pushed here would never trigger them
+# on its own.
+name: Tag plus
+
+on:
+  push:
+    branches:
+      - plus
+
+permissions:
+  contents: write
+
+env:
+  GO_VERSION: "~1.27.0"
+
+jobs:
+  tag:
+    name: Tag the next plus release
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
+
+      - name: Compute the next tag
+        id: version
+        run: |
+          tag=$(go run ./script/next-plus-version.go)
+          existing=$(git ls-remote --tags origin "refs/tags/$tag")
+          if [ -n "$existing" ]; then
+            echo "$tag already exists:" >&2
+            echo "$existing" >&2
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Push the tag
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+          SHA: ${{ github.sha }}
+        run: |
+          git tag "$TAG" "$SHA"
+          git push origin "refs/tags/$TAG"
+
+  release-windows:
+    needs: tag
+    permissions:
+      contents: write
+    uses: ./.github/workflows/release-plus-windows.yaml
+    with:
+      version: ${{ needs.tag.outputs.tag }}
+
+  release-linux:
+    needs: tag
+    permissions:
+      contents: write
+    uses: ./.github/workflows/release-plus-linux.yaml
+    with:
+      version: ${{ needs.tag.outputs.tag }}

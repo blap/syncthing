@@ -9,9 +9,14 @@
 
 // Prints the tag for the next plus release, e.g. v2.2.0-plus.2.
 //
-// The plus suffix counts up while the upstream base version is unchanged.
-// Once a newer upstream release is tagged, the suffix restarts at 1 with
-// that new base.
+// The base version is the highest version any tag names, counting plain
+// upstream tags (v2.2.0) as well as the bases of plus tags (v2.2.0-plus.1):
+// the fork does not carry upstream version tags past the release it was forked
+// from, so a checkout of it alone would otherwise fall back to an old base and
+// restart the suffix there.
+//
+// The suffix counts up while the base is unchanged and restarts at 1 once a
+// newer base is tagged.
 package main
 
 import (
@@ -31,10 +36,17 @@ func main() {
 		os.Exit(1)
 	}
 
-	var upstream [3]int
+	var base [3]int
+	haveBase := false
 	var lastPlus [3]int
 	lastPlusN := 0
-	haveUpstream, havePlus := false, false
+	havePlus := false
+
+	note := func(v [3]int) {
+		if !haveBase || less(base, v) {
+			base, haveBase = v, true
+		}
+	}
 
 	for _, line := range strings.Split(string(out), "\n") {
 		name := strings.TrimSpace(line)
@@ -49,6 +61,7 @@ func main() {
 			if err != nil || !ok || n < 0 {
 				continue
 			}
+			note(v)
 			if !havePlus || plusLess(lastPlus, lastPlusN, v, n) {
 				lastPlus, lastPlusN, havePlus = v, n, true
 			}
@@ -59,21 +72,21 @@ func main() {
 		if strings.Contains(rest, "-") {
 			continue
 		}
-		if v, ok := triplet(rest); ok && (!haveUpstream || less(upstream, v)) {
-			upstream, haveUpstream = v, true
+		if v, ok := triplet(rest); ok {
+			note(v)
 		}
 	}
 
-	if !haveUpstream {
-		fmt.Fprintln(os.Stderr, "no upstream version tag found")
+	if !haveBase {
+		fmt.Fprintln(os.Stderr, "no version tag found")
 		os.Exit(1)
 	}
 
-	if !havePlus || lastPlus != upstream {
-		fmt.Printf("v%d.%d.%d-plus.1\n", upstream[0], upstream[1], upstream[2])
+	if !havePlus || lastPlus != base {
+		fmt.Printf("v%d.%d.%d-plus.1\n", base[0], base[1], base[2])
 		return
 	}
-	fmt.Printf("v%d.%d.%d-plus.%d\n", upstream[0], upstream[1], upstream[2], lastPlusN+1)
+	fmt.Printf("v%d.%d.%d-plus.%d\n", base[0], base[1], base[2], lastPlusN+1)
 }
 
 func triplet(s string) ([3]int, bool) {

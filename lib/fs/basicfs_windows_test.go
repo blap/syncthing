@@ -71,15 +71,40 @@ func TestResolveWindows83(t *testing.T) {
 	}
 	fd.Close()
 
-	if res := fs.resolveWin83(shortAbs); res != longAbs {
-		t.Errorf(`Resolving for 8.3 names of "%v" resulted in "%v", expected "%v"`, shortAbs, res, longAbs)
-	}
+	t.Run("expand", func(t *testing.T) {
+		// Expanding a short name only tests anything when the volume actually
+		// generates them: with 8.3 name creation disabled there is no short
+		// name for LFDataTool, GetLongPathName has nothing to resolve and
+		// resolveWin83 falls back to the parent directory.
+		if short := getWin83ShortName(longAbs); !strings.Contains(short, "~") {
+			t.Skipf("%v has no 8.3 short name (%q), the volume does not generate them", longAbs, short)
+		}
+		if res := fs.resolveWin83(shortAbs); res != longAbs {
+			t.Errorf(`Resolving for 8.3 names of "%v" resulted in "%v", expected "%v"`, shortAbs, res, longAbs)
+		}
+	})
 	if res := fs.resolveWin83(deleted); res != filepath.Dir(deleted) {
 		t.Errorf(`Resolving for 8.3 names of "%v" resulted in "%v", expected "%v"`, deleted, res, filepath.Dir(deleted))
 	}
 	if res := fs.resolveWin83(notShort); res != notShort {
 		t.Errorf(`Resolving for 8.3 names of "%v" resulted in "%v", expected "%v"`, notShort, res, notShort)
 	}
+}
+
+// getWin83ShortName returns the 8.3 short name path of longPath. A volume
+// with 8.3 name creation disabled reports longPath itself, which is how the
+// caller tells a usable short name from none.
+func getWin83ShortName(longPath string) string {
+	in, err := syscall.UTF16PtrFromString(longPath)
+	if err != nil {
+		return ""
+	}
+	buf := make([]uint16, 2*len(longPath)+260)
+	n, err := windows.GetShortPathName(in, &buf[0], uint32(len(buf)))
+	if err != nil || n == 0 || n > uint32(len(buf)) {
+		return ""
+	}
+	return syscall.UTF16ToString(buf[:n])
 }
 
 func TestIsWindows83(t *testing.T) {

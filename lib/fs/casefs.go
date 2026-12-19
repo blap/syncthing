@@ -466,7 +466,10 @@ func (r *defaultRealCaser) realCase(name string) (string, error) {
 		if rest == "" {
 			break
 		}
-		parent = name[:len(name)-len(rest)]
+		// The key must not carry the trailing separator: added/removed key
+		// nodes by filepath.Dir/Join, so a "dir\" node would never be
+		// updated and would go stale after a rename.
+		parent = name[:len(name)-len(rest)-1]
 	}
 	r.cache.mut.Unlock()
 	if fast {

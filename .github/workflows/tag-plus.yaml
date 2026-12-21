@@ -55,7 +55,11 @@ jobs:
           TAG: ${{ steps.version.outputs.tag }}
           SHA: ${{ github.sha }}
         run: |
-          git tag "$TAG" "$SHA"
+          # Annotated rather than lightweight: git describe only counts annotated
+          # tags, so a build off the branch reports the last annotated one. The
+          # checkout has no git identity, hence the inline -c options.
+          git -c user.name="Bruno Pio" -c user.email="913963+blap@users.noreply.github.com" \
+            tag -a "$TAG" "$SHA" -m "syncthing plus $TAG"
           git push origin "refs/tags/$TAG"
 
   release-windows:

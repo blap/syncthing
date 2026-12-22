@@ -41,6 +41,12 @@ jobs:
       - name: Compute the next tag
         id: version
         run: |
+          # The fork does not mirror upstream's newer tags, but a release
+          # candidate the branch is merged past sets the base version, so the
+          # tag names have to be in the clone. Fetched into this runner only;
+          # nothing here pushes tags that are not a plus release.
+          git fetch --no-tags --quiet https://github.com/syncthing/syncthing \
+            'refs/tags/v*:refs/tags/v*'
           tag=$(go run ./script/next-plus-version.go)
           existing=$(git ls-remote --tags origin "refs/tags/$tag")
           if [ -n "$existing" ]; then

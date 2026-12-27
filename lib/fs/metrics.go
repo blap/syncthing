@@ -59,7 +59,6 @@ const (
 	metricOpWatch         = "watch"
 	metricOpHide          = "hide"
 	metricOpUnhide        = "unhide"
-	metricOpGlob          = "glob"
 	metricOpRoots         = "roots"
 	metricOpUsage         = "usage"
 	metricOpType          = "type"
@@ -674,32 +673,6 @@ func (m *metricsFS) Unhide(name string) error {
 	return m.next.Unhide(name)
 }
 
-func (m *metricsFS) Glob(pattern string) ([]string, error) {
-	t0 := time.Now()
-	m.mu.Lock()
-	if m.counters == nil {
-		m.counters = make(map[string]*[3]prometheus.Counter)
-		m.root = m.next.URI()
-	}
-	counters, ok := m.counters[metricOpGlob]
-	if !ok {
-		counters = &[3]prometheus.Counter{
-			metricTotalOperationSeconds.WithLabelValues(m.root, metricOpGlob),
-			metricTotalOperationsCount.WithLabelValues(m.root, metricOpGlob),
-			nil,
-		}
-		m.counters[metricOpGlob] = counters
-	}
-	m.mu.Unlock()
-	defer func() {
-		if dur := time.Since(t0).Seconds(); dur > 0 {
-			counters[0].Add(dur)
-		}
-		counters[1].Inc()
-	}()
-	return m.next.Glob(pattern)
-}
-
 func (m *metricsFS) Roots() ([]string, error) {
 	t0 := time.Now()
 	m.mu.Lock()
@@ -726,7 +699,7 @@ func (m *metricsFS) Roots() ([]string, error) {
 	return m.next.Roots()
 }
 
-func (m *metricsFS) Usage(name string) (Usage, error) {
+func (m *metricsFS) Usage() (Usage, error) {
 	t0 := time.Now()
 	m.mu.Lock()
 	if m.counters == nil {
@@ -749,7 +722,7 @@ func (m *metricsFS) Usage(name string) (Usage, error) {
 		}
 		counters[1].Inc()
 	}()
-	return m.next.Usage(name)
+	return m.next.Usage()
 }
 
 func (m *metricsFS) Type() FilesystemType {

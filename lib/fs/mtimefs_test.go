@@ -117,7 +117,10 @@ func TestMtimeFSWalk(t *testing.T) {
 	}
 
 	found := false
-	_ = walkFs.Walk("", func(path string, info FileInfo, err error) error {
+	err = walkFs.Walk(".", func(path string, info FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
 		if path == "file" {
 			found = true
 			if !info.ModTime().Equal(newTime) {
@@ -126,6 +129,9 @@ func TestMtimeFSWalk(t *testing.T) {
 		}
 		return nil
 	})
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	if !found {
 		t.Error("did not find")

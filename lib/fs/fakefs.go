@@ -695,7 +695,7 @@ func (*fakeFS) Roots() ([]string, error) {
 	return []string{"/"}, nil
 }
 
-func (*fakeFS) Usage(_ string) (Usage, error) {
+func (*fakeFS) Usage() (Usage, error) {
 	return Usage{}, errors.New("not implemented")
 }
 

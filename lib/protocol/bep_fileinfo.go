@@ -307,11 +307,31 @@ func (f *FileInfo) InConflictWith(previous FileInfo) bool {
 		return false
 	}
 
+	if f.Type == FileInfoTypeFile && previous.Type == FileInfoTypeFile &&
+		f.Size == 0 && previous.Size == 0 {
+		// Both sides describe an empty regular file, which holds the same
+		// contents by definition. Deletions and cleared entries carry no
+		// hashes at all, so the comparisons below cannot see that they match.
+		return false
+	}
+
 	if len(f.PreviousBlocksHash) == 0 || len(f.BlocksHash) == 0 {
 		// Don't have data to make a content determination, or the type has
 		// changed (file to directory, etc). Consider it a conflict.
 		return true
 	}
+
+	if bytes.Equal(f.BlocksHash, previous.BlocksHash) {
+		// Both sides arrived at the same contents independently of each other,
+		// so a conflict copy would only duplicate bytes we already have.
+		//
+		// This compares the block list hashes directly rather than through
+		// BlocksEqual: that helper falls back to comparing the block lists,
+		// which are often not loaded on either side, and an empty list matches
+		// an empty list.
+		return false
+	}
+
 	// If the new file is based on the old contents we have, it's not really
 	// a conflict.
 	return !bytes.Equal(f.PreviousBlocksHash, previous.BlocksHash)

@@ -269,6 +269,113 @@ func TestIsEquivalent(t *testing.T) {
 	}
 }
 
+func TestInConflictWith(t *testing.T) {
+	// Two versions from different devices that are concurrent with each
+	// other, so the ordering never settles it for us.
+	verLocal := Vector{Counters: []Counter{{ID: 1, Value: 2}}}
+	verRemote := Vector{Counters: []Counter{{ID: 2, Value: 2}}}
+
+	hashOne := []byte{1, 1, 1, 1}
+	hashTwo := []byte{2, 2, 2, 2}
+	hashThree := []byte{3, 3, 3, 3}
+
+	cases := []struct {
+		desc     string
+		f        FileInfo // the incoming file
+		previous FileInfo // the file we have locally
+		want     bool
+	}{
+		{
+			// Both sides reached the same contents independently: a conflict
+			// copy would duplicate the bytes that are already on disk.
+			desc:     "same contents on both sides",
+			f:        FileInfo{Type: FileInfoTypeFile, Size: 10, Version: verRemote, BlocksHash: hashOne, PreviousBlocksHash: hashTwo},
+			previous: FileInfo{Type: FileInfoTypeFile, Size: 10, Version: verLocal, BlocksHash: hashOne, PreviousBlocksHash: hashThree},
+			want:     false,
+		},
+		{
+			desc:     "different contents on the two sides",
+			f:        FileInfo{Type: FileInfoTypeFile, Size: 10, Version: verRemote, BlocksHash: hashTwo, PreviousBlocksHash: hashThree},
+			previous: FileInfo{Type: FileInfoTypeFile, Size: 10, Version: verLocal, BlocksHash: hashOne, PreviousBlocksHash: hashThree},
+			want:     true,
+		},
+		{
+			// We have no block hash of our own, so we cannot claim that the
+			// contents match.
+			desc:     "local side has no block hash",
+			f:        FileInfo{Type: FileInfoTypeFile, Size: 10, Version: verRemote, BlocksHash: hashOne, PreviousBlocksHash: hashTwo},
+			previous: FileInfo{Type: FileInfoTypeFile, Size: 10, Version: verLocal},
+			want:     true,
+		},
+		{
+			// A delete carries no blocks at all, so it conflicts with a local
+			// edit and the edited file is kept as a conflict copy.
+			desc:     "remote delete of a file we edited",
+			f:        FileInfo{Type: FileInfoTypeFile, Size: 0, Version: verRemote, PreviousBlocksHash: hashOne},
+			previous: FileInfo{Type: FileInfoTypeFile, Size: 10, Version: verLocal, BlocksHash: hashTwo, PreviousBlocksHash: hashOne},
+			want:     true,
+		},
+		{
+			// The empty-file shortcut must not apply across types, or an empty
+			// file would be dropped without a copy when a directory arrives.
+			desc:     "directory replacing an empty file",
+			f:        FileInfo{Type: FileInfoTypeDirectory, Size: 0, Version: verRemote},
+			previous: FileInfo{Type: FileInfoTypeFile, Size: 0, Version: verLocal},
+			want:     true,
+		},
+		{
+			// The same delete arriving for a file that is empty on our side
+			// carries no content worth keeping, so the delete is applied and
+			// the name disappears without a conflict copy.
+			desc:     "remote delete of a local empty file",
+			f:        FileInfo{Type: FileInfoTypeFile, Size: 0, Version: verRemote, Deleted: true},
+			previous: FileInfo{Type: FileInfoTypeFile, Size: 0, Version: verLocal},
+			want:     false,
+		},
+		{
+			desc:     "empty file on both sides",
+			f:        FileInfo{Type: FileInfoTypeFile, Size: 0, Version: verRemote},
+			previous: FileInfo{Type: FileInfoTypeFile, Size: 0, Version: verLocal},
+			want:     false,
+		},
+		{
+			desc:     "empty file locally, content arriving",
+			f:        FileInfo{Type: FileInfoTypeFile, Size: 10, Version: verRemote, BlocksHash: hashOne, PreviousBlocksHash: hashTwo},
+			previous: FileInfo{Type: FileInfoTypeFile, Size: 0, Version: verLocal},
+			want:     true,
+		},
+		{
+			// Ordering wins over any content consideration.
+			desc:     "incoming is strictly newer",
+			f:        FileInfo{Type: FileInfoTypeFile, Size: 10, Version: Vector{Counters: []Counter{{ID: 1, Value: 2}, {ID: 2, Value: 3}}}, BlocksHash: hashTwo},
+			previous: FileInfo{Type: FileInfoTypeFile, Size: 10, Version: verLocal, BlocksHash: hashOne},
+			want:     false,
+		},
+		{
+			// The pre-existing content heuristic: the incoming file was built
+			// on the contents we already have.
+			desc:     "incoming derived from local contents",
+			f:        FileInfo{Type: FileInfoTypeFile, Size: 10, Version: verRemote, BlocksHash: hashTwo, PreviousBlocksHash: hashOne},
+			previous: FileInfo{Type: FileInfoTypeFile, Size: 10, Version: verLocal, BlocksHash: hashOne, PreviousBlocksHash: hashThree},
+			want:     false,
+		},
+		{
+			// No version data at all on either side is a conflict, not an
+			// accidental match of two empty block lists.
+			desc:     "neither side has block data",
+			f:        FileInfo{Type: FileInfoTypeFile, Size: 10, Version: verRemote},
+			previous: FileInfo{Type: FileInfoTypeFile, Size: 10, Version: verLocal},
+			want:     true,
+		},
+	}
+
+	for _, tc := range cases {
+		if got := tc.f.InConflictWith(tc.previous); got != tc.want {
+			t.Errorf("%s: f.InConflictWith(previous) => %v, expected %v", tc.desc, got, tc.want)
+		}
+	}
+}
+
 func TestSha256OfEmptyBlock(t *testing.T) {
 	// every block size should have a correct entry in sha256OfEmptyBlock
 	for blockSize := MinBlockSize; blockSize <= MaxBlockSize; blockSize *= 2 {

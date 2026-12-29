@@ -134,6 +134,7 @@ func (f *receiveOnlyFolder) revert(ctx context.Context) error {
 			fi.Version = protocol.Vector{} // if this file ever resurfaces anywhere we want our delete to be strictly older
 		case gf.IsEquivalentOptional(fi, protocol.FileInfoComparison{
 			ModTimeWindow:   f.modTimeWindow,
+			IgnorePerms:     f.IgnorePerms,
 			IgnoreFlags:     protocol.FlagLocalReceiveOnly,
 			IgnoreOwnership: !f.SyncOwnership,
 			IgnoreXattrs:    !f.SyncXattrs,
